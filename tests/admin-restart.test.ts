@@ -72,7 +72,7 @@ describe('guarded bridge restart', () => {
       runningTasks: new Map([['running', {}]]), admitting: new Map([['running', {}], ['downloading', {}]]),
       continuationTasks: new Map([['continuation', {}]]),
       persistentRegistry: { list: () => [{ chatId: 'running', hasActiveTurn: true }, { chatId: 'background', hasActiveTurn: true }, { chatId: 'idle', hasActiveTurn: false }] },
-      messageQueues: new Map([['running', [{}, {}]]]), pendingBatches: new Map([['media', {}]]),
+      messageQueues: new Map([['running', [{ kind: 'message' }, { kind: 'message' }, { kind: 'scheduled' }]]]), pendingBatches: new Map([['media', {}]]),
     };
     expect(MessageBridge.prototype.getRestartActivity.call(bridge as unknown as MessageBridge)).toEqual({ active: 4, queued: 3 });
   });

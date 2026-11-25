@@ -44,15 +44,18 @@ function createMockLogger(): Logger {
 
 interface MockBridgeOpts {
   botExists?: boolean;
-  isBusy?: boolean;
   executeSuccess?: boolean;
 }
 
 function createMockRegistry(opts: MockBridgeOpts = {}): BotRegistry {
-  const { botExists = true, isBusy = false, executeSuccess = true } = opts;
+  const { botExists = true, executeSuccess = true } = opts;
   const mockBridge = {
-    isBusy: vi.fn().mockReturnValue(isBusy),
-    executeApiTask: vi.fn().mockResolvedValue({ success: executeSuccess }),
+    // Stand-in for the bridge's chat queue: idle chat → start immediately.
+    enqueueScheduledTask: vi.fn(async (_opts: unknown, q: { onStart?: () => void }) => {
+      q.onStart?.();
+      return { success: executeSuccess, responseText: '' };
+    }),
+    cancelScheduledTask: vi.fn().mockReturnValue(false),
   };
   const mockSender = {
     sendTextNotice: vi.fn().mockResolvedValue(undefined),
@@ -117,7 +120,7 @@ describe('TaskScheduler one-time tasks — creation', () => {
     expect(task.label).toBe('My label');
     expect(task.sendCards).toBe(false);
     expect(task.status).toBe('pending');
-    expect(task.retryCount).toBe(0);
+    expect(task.retryCount).toBeUndefined(); // legacy field, no longer set
     expect(task.executeAt).toBeGreaterThanOrEqual(now + 120_000 - 50);
     expect(task.executeAt).toBeLessThanOrEqual(now + 120_000 + 50);
 
@@ -293,7 +296,7 @@ describe('TaskScheduler one-time tasks — persistence', () => {
 // =====================================================================
 
 describe('TaskScheduler one-time tasks — execution', () => {
-  it('fires task after delay and calls executeApiTask', async () => {
+  it('fires task after delay and calls enqueueScheduledTask', async () => {
     const registry = createMockRegistry({ executeSuccess: true });
     const scheduler = new TaskScheduler(registry, createMockLogger());
 
@@ -307,12 +310,13 @@ describe('TaskScheduler one-time tasks — execution', () => {
     await vi.advanceTimersByTimeAsync(100);
 
     const bot = (registry.get as ReturnType<typeof vi.fn>).mock.results[0]?.value;
-    expect(bot?.bridge.executeApiTask).toHaveBeenCalledWith(
+    expect(bot?.bridge.enqueueScheduledTask).toHaveBeenCalledWith(
       expect.objectContaining({
         prompt: 'Do work',
         chatId: 'chat1',
         userId: 'scheduler',
       }),
+      expect.objectContaining({ taskId: expect.any(String) }),
     );
     scheduler.destroy();
   });
@@ -341,82 +345,6 @@ describe('TaskScheduler one-time tasks — execution', () => {
     const callsAfter = (registry.get as ReturnType<typeof vi.fn>).mock.calls.length;
     // registry.get should not be called for a cancelled task
     expect(callsAfter).toBe(callsBefore);
-    scheduler.destroy();
-  });
-});
-
-// =====================================================================
-// Retry behavior — chat busy
-// =====================================================================
-
-describe('TaskScheduler one-time tasks — retry when chat busy', () => {
-  it('marks task failed and sends notification after max retries with busy chat', async () => {
-    const mockBridge = {
-      isBusy: vi.fn().mockReturnValue(true), // always busy
-      executeApiTask: vi.fn(),
-    };
-    const mockSender = { sendTextNotice: vi.fn().mockResolvedValue(undefined) };
-    const mockBot = {
-      bridge: mockBridge,
-      sender: mockSender,
-      config: {},
-    };
-    const registry = {
-      get: vi.fn().mockReturnValue(mockBot),
-      list: vi.fn().mockReturnValue([]),
-    } as unknown as BotRegistry;
-
-    const scheduler = new TaskScheduler(registry, createMockLogger());
-
-    scheduler.scheduleTask({
-      botName: 'testbot',
-      chatId: 'always-busy',
-      prompt: 'Never runs',
-      label: 'Stuck task',
-      delaySeconds: 0,
-    });
-
-    // Initial fire + 5 retries (MAX_RETRIES = 5), each 30s apart
-    await vi.advanceTimersByTimeAsync(5 * 30_100 + 200);
-
-    expect(mockSender.sendTextNotice).toHaveBeenCalledWith(
-      'always-busy',
-      'Scheduled Task Failed',
-      expect.stringContaining('Stuck task'),
-      'red',
-    );
-    expect(mockBridge.executeApiTask).not.toHaveBeenCalled();
-
-    scheduler.destroy();
-  });
-
-  it('retries correctly up to the limit (retryCount increments)', async () => {
-    // Intercept the task state when executeApiTask is never called
-    const mockBridge = {
-      isBusy: vi.fn().mockReturnValue(true),
-      executeApiTask: vi.fn(),
-    };
-    const mockSender = { sendTextNotice: vi.fn().mockResolvedValue(undefined) };
-    const registry = {
-      get: vi.fn().mockReturnValue({ bridge: mockBridge, sender: mockSender, config: {} }),
-      list: vi.fn().mockReturnValue([]),
-    } as unknown as BotRegistry;
-
-    const scheduler = new TaskScheduler(registry, createMockLogger());
-    const task = scheduler.scheduleTask({
-      botName: 'b',
-      chatId: 'c',
-      prompt: 'retry test',
-      delaySeconds: 0,
-    });
-
-    // After 3 retries
-    await vi.advanceTimersByTimeAsync(3 * 30_100 + 200);
-
-    // The task should still exist (not yet at max retries = 5)
-    // registry.get should have been called 4 times (initial + 3 retries)
-    expect(registry.get as ReturnType<typeof vi.fn>).toHaveBeenCalledTimes(4);
-
     scheduler.destroy();
   });
 });
@@ -455,13 +383,13 @@ describe('TaskScheduler one-time tasks — long delays', () => {
     const bridge = (registry.get as any)().bridge;
 
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(bridge.executeApiTask).not.toHaveBeenCalled();
+    expect(bridge.enqueueScheduledTask).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(25 * 24 * 60 * 60 * 1000); // past the first re-check
-    expect(bridge.executeApiTask).not.toHaveBeenCalled();
+    expect(bridge.enqueueScheduledTask).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(5 * 24 * 60 * 60 * 1000);
-    expect(bridge.executeApiTask).toHaveBeenCalledTimes(1);
+    expect(bridge.enqueueScheduledTask).toHaveBeenCalledTimes(1);
     scheduler.destroy();
   });
 
@@ -472,7 +400,7 @@ describe('TaskScheduler one-time tasks — long delays', () => {
     await vi.advanceTimersByTimeAsync(26 * 24 * 60 * 60 * 1000); // re-check timer already re-armed
     expect(scheduler.cancelTask(task.id)).toBe(true);
     await vi.advanceTimersByTimeAsync(10 * 24 * 60 * 60 * 1000);
-    expect((registry.get as any)().bridge.executeApiTask).not.toHaveBeenCalled();
+    expect((registry.get as any)().bridge.enqueueScheduledTask).not.toHaveBeenCalled();
     scheduler.destroy();
   });
 });

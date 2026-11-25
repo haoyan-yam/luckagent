@@ -25,8 +25,9 @@ import type { Overview, ScheduleTask } from '../api/types';
 
 type TypeFilter = ScheduleTask['type'] | 'all';
 
-const STATUS_LABEL: Record<string, string> = { active: '进行中', paused: '已暂停', pending: '待执行' };
-const STATUS_ORDER = ['active', 'paused', 'pending'];
+// waiting = fired but queued behind a busy chat (runs as soon as the bot is free)
+const STATUS_LABEL: Record<string, string> = { active: '进行中', paused: '已暂停', pending: '待执行', waiting: '排队中' };
+const STATUS_ORDER = ['active', 'paused', 'pending', 'waiting'];
 
 const statusTag = (v: string) =>
   v === 'active' ? (
@@ -35,6 +36,8 @@ const statusTag = (v: string) =>
     <Tag color="orange">已暂停</Tag>
   ) : v === 'pending' ? (
     <Tag color="blue">待执行</Tag>
+  ) : v === 'waiting' ? (
+    <Tag color="gold">排队中</Tag>
   ) : (
     <Tag>{v}</Tag>
   );
@@ -56,7 +59,7 @@ export default function SchedulePage() {
   const botNames = (overview?.bots || []).map((b) => b.name);
 
   const all: ScheduleTask[] = useMemo(
-    () => [...(data?.recurringTasks || []), ...(data?.tasks || []).filter((t) => t.status === 'pending')],
+    () => [...(data?.recurringTasks || []), ...(data?.tasks || []).filter((t) => t.status === 'pending' || t.status === 'waiting')],
     [data],
   );
 

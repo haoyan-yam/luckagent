@@ -285,11 +285,12 @@ describe('MessageBridge quote-reply queue guard (patch P)', () => {
 
     const queue = bridge.messageQueues.get('chat-1');
     expect(queue).toHaveLength(3); // om_a ｜ om_b（m3 并入）｜ 无引用
-    expect(queue[0].parentId).toBe('om_a');
-    expect(queue[1].parentId).toBe('om_b');
-    expect(queue[1].text).toContain('tweak B');
-    expect(queue[1].text).toContain('more detail for B');
-    expect(queue[2].parentId).toBeUndefined();
+    expect(queue.every((i: any) => i.kind === 'message')).toBe(true);
+    expect(queue[0].msg.parentId).toBe('om_a');
+    expect(queue[1].msg.parentId).toBe('om_b');
+    expect(queue[1].msg.text).toContain('tweak B');
+    expect(queue[1].msg.text).toContain('more detail for B');
+    expect(queue[2].msg.parentId).toBeUndefined();
 
     bridge.runningTasks.delete('chat-1');
     bridge.destroy();

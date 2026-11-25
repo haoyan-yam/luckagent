@@ -47,7 +47,18 @@ export class CommandHandler {
      * resumes via `claude --resume`. Backs both `/resume` forms.
      */
     private applyResume: (chatId: string, sessionId: string) => Promise<void>,
+    /**
+     * Number of scheduled tasks still waiting in the chat queue. /stop and
+     * /reset deliberately keep them (clearQueue only drops user messages),
+     * so the notice tells the user they will run next.
+     */
+    private countScheduledQueued: (chatId: string) => number = () => 0,
   ) {}
+
+  private keptScheduledNote(chatId: string): string {
+    const n = this.countScheduledQueued(chatId);
+    return n > 0 ? `\n\n⏰ 队列中保留了 **${n}** 个定时任务，会接着执行。` : '';
+  }
 
   /** Set the doc sync service (optional, only available for Feishu bots). */
   setDocSync(docSync: DocSync): void {
@@ -99,7 +110,11 @@ export class CommandHandler {
         ].join('\n'));
         return true;
 
-      case '/reset':
+      case '/reset': {
+        // Read now: by the time the notice goes out (after releaseExecutor) a
+        // kept scheduled task may already have started. clearQueue below only
+        // drops user messages, so the count is the same before and after it.
+        const resetKeptNote = this.keptScheduledNote(chatId);
         {
           const task = this.getRunningTask(chatId);
           const cleared = this.clearQueue(chatId);
@@ -133,8 +148,9 @@ export class CommandHandler {
         } catch (err) {
           this.logger.warn({ err, chatId }, 'Failed to release persistent executor on /reset');
         }
-        await this.sender.sendTextNotice(chatId, '✅ Session Reset', 'Conversation cleared. Working directory preserved.', 'green');
+        await this.sender.sendTextNotice(chatId, '✅ Session Reset', `Conversation cleared. Working directory preserved.${resetKeptNote}`, 'green');
         return true;
+      }
 
       case '/stop': {
         const task = this.getRunningTask(chatId);
@@ -148,7 +164,7 @@ export class CommandHandler {
           const body = cleared > 0
             ? `Current task aborted. Discarded **${cleared}** queued message${cleared === 1 ? '' : 's'}.`
             : 'Current task has been aborted.';
-          await this.sender.sendTextNotice(chatId, '🛑 Stopped', body, 'orange');
+          await this.sender.sendTextNotice(chatId, '🛑 Stopped', body + this.keptScheduledNote(chatId), 'orange');
         } else if (cleared > 0) {
           // No running task but queued messages existed — clear them too.
           this.audit.log({ event: 'queue_cleared', botName: this.config.name, chatId, userId, meta: { clearedQueue: cleared } });

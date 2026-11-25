@@ -3,7 +3,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Logger } from '../utils/logger.js';
-import type { BotRegistry } from '../api/bot-registry.js';
+import type { BotRegistry, RegisteredBot } from '../api/bot-registry.js';
+import type { ScheduledRunResult } from '../bridge/message-bridge.js';
 import { isValidCron, nextCronOccurrence, getDefaultTimezone } from './cron-utils.js';
 import { normalizeTimezone } from '../utils/timezone.js';
 
@@ -24,9 +25,19 @@ export interface ScheduledTask {
   executeAt: number;       // Unix ms
   sendCards: boolean;
   label?: string;
-  status: 'pending' | 'executing' | 'completed' | 'failed' | 'cancelled';
+  /**
+   * pending   — timer not fired yet
+   * waiting   — fired, sitting in the bridge's chat queue until the chat is idle
+   * executing — admitted and running (never auto-rerun after a crash: it may
+   *             already have sent messages)
+   */
+  status: 'pending' | 'waiting' | 'executing' | 'completed' | 'failed' | 'cancelled';
   createdAt: number;
-  retryCount: number;
+  /** @deprecated Legacy busy-poll counter; kept only so old persisted data loads. */
+  retryCount?: number;
+  /** When the task first entered the wait queue. The wait budget counts from
+   *  here and keeps counting across restarts (not reset on re-enqueue). */
+  waitingSince?: number;
   parentRecurringId?: string;  // set if spawned by a recurring task
 }
 
@@ -91,8 +102,12 @@ interface PersistedData {
 
 // --- Constants ---
 
-const MAX_RETRIES = 5;
-const RETRY_DELAY_MS = 30_000; // 30 seconds
+/** How long a fired task may wait in the chat queue before it is given up. */
+const DEFAULT_MAX_WAIT_MS = 30 * 60_000;
+function scheduleMaxWaitMs(): number {
+  const v = Number(process.env.LUCKAGENT_SCHEDULE_MAX_WAIT_MS);
+  return Number.isFinite(v) && v > 0 ? v : DEFAULT_MAX_WAIT_MS;
+}
 const STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_SETTIMEOUT_MS = 2_147_483_647; // 2^31 - 1 (~24.8 days)
 // Honor SESSION_STORE_DIR so a secondary luckagent instance (same working tree,
@@ -110,6 +125,9 @@ export class TaskScheduler {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private recurringTasks = new Map<string, RecurringTask>();
   private recurringTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Deferred post-restore work (re-enqueue 'waiting', notify interrupted). */
+  private restoreTimer: ReturnType<typeof setTimeout> | undefined;
+  private destroyed = false;
 
   constructor(
     private registry: BotRegistry,
@@ -133,7 +151,6 @@ export class TaskScheduler {
       label: input.label,
       status: 'pending',
       createdAt: now,
-      retryCount: 0,
     };
 
     this.tasks.set(task.id, task);
@@ -167,13 +184,19 @@ export class TaskScheduler {
 
   cancelTask(id: string): boolean {
     const task = this.tasks.get(id);
-    if (!task || task.status !== 'pending') return false;
+    // 'executing' stays non-cancellable (as before): the turn is already running.
+    if (!task || (task.status !== 'pending' && task.status !== 'waiting')) return false;
 
+    const wasWaiting = task.status === 'waiting';
     task.status = 'cancelled';
     const timer = this.timers.get(id);
     if (timer) {
       clearTimeout(timer);
       this.timers.delete(id);
+    }
+    if (wasWaiting) {
+      // Pull it out of the chat queue; fireTask's await then settles as 'cancelled'.
+      this.registry.get(task.botName)?.bridge.cancelScheduledTask(task.chatId, id);
     }
     this.saveToDisk();
 
@@ -182,7 +205,7 @@ export class TaskScheduler {
   }
 
   listTasks(): ScheduledTask[] {
-    return Array.from(this.tasks.values()).filter((t) => t.status === 'pending');
+    return Array.from(this.tasks.values()).filter((t) => t.status === 'pending' || t.status === 'waiting');
   }
 
   taskCount(): number {
@@ -336,6 +359,14 @@ export class TaskScheduler {
   // ===== Lifecycle =====
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.restoreTimer) clearTimeout(this.restoreTimer);
+    // Waiting tasks stay 'waiting' on disk and are re-enqueued after restart.
+    // Pull them out of the bridge queue now so none starts during shutdown
+    // (it would then be marked interrupted on the next boot).
+    for (const task of this.tasks.values()) {
+      if (task.status === 'waiting') this.registry.get(task.botName)?.bridge.cancelScheduledTask(task.chatId, task.id);
+    }
     for (const timer of this.timers.values()) {
       clearTimeout(timer);
     }
@@ -367,9 +398,15 @@ export class TaskScheduler {
     this.timers.set(task.id, timer);
   }
 
-  private async fireTask(id: string): Promise<void> {
+  /**
+   * [design-note W] Fire a task: hand it to the bridge's chat queue and wait until it has run
+   * (or given up). `resume` re-enqueues a task restored as 'waiting' after a
+   * restart; a normal timer fire only accepts 'pending' so a stray second
+   * fire can never enqueue the same task twice.
+   */
+  private async fireTask(id: string, resume = false): Promise<void> {
     const task = this.tasks.get(id);
-    if (!task || task.status !== 'pending') return;
+    if (!task || task.status !== (resume ? 'waiting' : 'pending')) return;
 
     this.timers.delete(id);
 
@@ -381,57 +418,98 @@ export class TaskScheduler {
       return;
     }
 
-    // If chat is busy, retry
-    if (bot.bridge.isBusy(task.chatId)) {
-      if (task.retryCount < MAX_RETRIES) {
-        task.retryCount++;
-        this.logger.info({ taskId: id, retryCount: task.retryCount }, 'Chat busy, retrying scheduled task');
-        const timer = setTimeout(() => this.fireTask(id), RETRY_DELAY_MS);
-        this.timers.set(id, timer);
-        this.saveToDisk();
-        return;
-      }
+    const now = Date.now();
+    task.waitingSince ??= now;
+    task.status = 'waiting';
+    this.saveToDisk();
 
-      // Max retries exceeded — notify user and mark failed
-      this.logger.warn({ taskId: id }, 'Scheduled task failed after max retries (chat busy)');
+    const maxWait = scheduleMaxWaitMs();
+    const remaining = task.waitingSince + maxWait - now;
+    if (remaining <= 0) {
+      // Only reachable on resume: the wait budget ran out while we were down.
+      this.logger.warn({ taskId: id, waitedMs: now - task.waitingSince }, 'Scheduled task wait budget exhausted across restart');
       task.status = 'failed';
       this.saveToDisk();
-      try {
-        await bot.sender.sendTextNotice(
-          task.chatId,
-          'Scheduled Task Failed',
-          `Task "${task.label || task.prompt.slice(0, 50)}" could not run because the chat was busy. Please retry manually.`,
-          'red',
-        );
-      } catch (err) {
-        this.logger.error({ err, taskId: id }, 'Failed to send task failure notification');
-      }
+      await this.notifyFailure(bot, task, `等待超过 ${Math.round(maxWait / 60_000)} 分钟仍没轮到（期间服务重启过）。`);
       return;
     }
 
-    // Execute the task
-    task.status = 'executing';
-    this.saveToDisk();
-    this.logger.info({ taskId: id, botName: task.botName, chatId: task.chatId }, 'Firing scheduled task');
-
+    let result: ScheduledRunResult;
     try {
-      const result = await bot.bridge.executeApiTask({
-        prompt: task.prompt,
-        chatId: task.chatId,
-        userId: 'scheduler',
-        sendCards: task.sendCards,
-      });
-
-      task.status = result.success ? 'completed' : 'failed';
-      if (!result.success) {
-        this.logger.warn({ taskId: id, error: result.error }, 'Scheduled task completed with error');
-      }
+      result = await bot.bridge.enqueueScheduledTask(
+        { prompt: task.prompt, chatId: task.chatId, userId: 'scheduler', sendCards: task.sendCards },
+        {
+          taskId: id,
+          maxWaitMs: remaining,
+          onStart: () => {
+            if (this.destroyed) return;
+            task.status = 'executing';
+            this.saveToDisk();
+            const waitedMs = Date.now() - (task.waitingSince ?? Date.now());
+            this.logger.info(
+              { event: 'scheduled_task_waited', taskId: id, botName: task.botName, chatId: task.chatId, waitedMs },
+              'Firing scheduled task',
+            );
+          },
+        },
+      );
     } catch (err: any) {
       this.logger.error({ err, taskId: id }, 'Scheduled task execution error');
-      task.status = 'failed';
+      result = { success: false, responseText: '', error: String(err?.message || err) };
     }
 
+    // Shutting down: leave the persisted state alone ('waiting' resumes on boot).
+    if (this.destroyed) return;
+    // cancelTask may have flipped the status while we awaited (TS can't see that).
+    if ((task.status as ScheduledTask['status']) === 'cancelled' || result.waitError === 'cancelled') {
+      task.status = 'cancelled';
+      this.saveToDisk();
+      return;
+    }
+
+    if (result.waitError === 'wait_timeout') {
+      task.status = 'failed';
+      this.saveToDisk();
+      const waitedMin = Math.round((Date.now() - task.waitingSince) / 60_000);
+      const ahead = result.aheadCount ? `，前面还有 ${result.aheadCount} 个任务` : '';
+      this.logger.warn({ taskId: id, waitedMs: Date.now() - task.waitingSince, aheadCount: result.aheadCount }, 'Scheduled task failed: wait timeout');
+      await this.notifyFailure(bot, task, `已等待 ${waitedMin} 分钟，bot 一直在处理其他任务${ahead}。`);
+      return;
+    }
+    if (result.waitError === 'queue_full') {
+      task.status = 'failed';
+      this.saveToDisk();
+      this.logger.warn({ taskId: id }, 'Scheduled task failed: chat queue full');
+      await this.notifyFailure(bot, task, '同一时间排队的定时任务太多，超出了上限。');
+      return;
+    }
+
+    task.status = result.success ? 'completed' : 'failed';
     this.saveToDisk();
+    if (!result.success) {
+      this.logger.warn({ taskId: id, error: result.error }, 'Scheduled task completed with error');
+      // With sendCards the error card itself already told the chat; without
+      // cards (silent tasks) a failure used to vanish into the log.
+      if (!task.sendCards) {
+        await this.notifyFailure(bot, task, `执行出错：${redactIds(result.error || '未知错误').slice(0, 120)}`);
+      }
+    }
+  }
+
+  /** Human-readable (Chinese) failure notice in the task's chat. */
+  private async notifyFailure(bot: RegisteredBot, task: ScheduledTask, reason: string): Promise<void> {
+    const body = [
+      `**任务：**${taskDisplayName(task)}`,
+      `**原定：**${formatScheduleTime(task.executeAt)}`,
+      `**原因：**${reason}`,
+      '',
+      '需要的话直接在群里 @我 补跑一次。',
+    ].join('\n');
+    try {
+      await bot.sender.sendTextNotice(task.chatId, '⏰ 定时任务没能执行', body, 'orange');
+    } catch (err) {
+      this.logger.error({ err, taskId: task.id }, 'Failed to send task failure notification');
+    }
   }
 
   // ===== Recurring timer internals =====
@@ -460,6 +538,18 @@ export class TaskScheduler {
     if (!recurring || recurring.status !== 'active') return;
 
     this.recurringTimers.delete(recurringId);
+    const firedFor = recurring.nextExecuteAt;
+
+    // A predecessor still queued (never started) is superseded: only the
+    // newest occurrence runs, so a long-busy chat never piles up copies.
+    // One that is already executing is left alone; the new one queues behind.
+    if (recurring.currentChildId) {
+      const prev = this.tasks.get(recurring.currentChildId);
+      if (prev && (prev.status === 'waiting' || prev.status === 'pending')) {
+        this.cancelTask(prev.id);
+        this.logger.info({ recurringId, childId: prev.id }, 'Recurring task: superseded a still-waiting instance');
+      }
+    }
 
     // Create a one-time child task for this occurrence
     const child: ScheduledTask = {
@@ -472,35 +562,36 @@ export class TaskScheduler {
       label: recurring.label ? `${recurring.label} (recurring)` : undefined,
       status: 'pending',
       createdAt: Date.now(),
-      retryCount: 0,
       parentRecurringId: recurring.id,
     };
 
     this.tasks.set(child.id, child);
     recurring.currentChildId = child.id;
+
+    // Schedule the next occurrence NOW, not after this instance finishes: a
+    // child may wait up to MAX_WAIT in the queue, which would otherwise push
+    // the whole cycle back. Compute from just past the occurrence being fired
+    // so a timer that fires a hair early can't re-select the same minute.
+    recurring.nextExecuteAt = nextCronOccurrence(
+      recurring.cronExpr,
+      recurring.timezone,
+      new Date(Math.max(Date.now(), firedFor) + 1000),
+    );
+    this.setRecurringTimer(recurring);
     this.saveToDisk();
 
     this.logger.info(
-      { recurringId, childId: child.id, botName: recurring.botName, chatId: recurring.chatId },
+      { recurringId, childId: child.id, botName: recurring.botName, chatId: recurring.chatId, nextExecuteAt: new Date(recurring.nextExecuteAt).toISOString() },
       'Firing recurring task instance',
     );
 
-    // Execute via existing fireTask (handles retries, bot lookup, etc.)
     await this.fireTask(child.id);
+    if (this.destroyed) return;
 
-    // After execution, schedule next occurrence (if still active)
-    recurring.lastExecutedAt = Date.now();
-    recurring.currentChildId = undefined;
-
-    if (recurring.status === 'active') {
-      recurring.nextExecuteAt = nextCronOccurrence(recurring.cronExpr, recurring.timezone);
-      this.setRecurringTimer(recurring);
-      this.logger.info(
-        { recurringId, nextExecuteAt: new Date(recurring.nextExecuteAt).toISOString() },
-        'Recurring task: next occurrence scheduled',
-      );
-    }
-
+    // A superseded (cancelled) instance never ran — don't count it as executed.
+    if (child.status !== 'cancelled') recurring.lastExecutedAt = Date.now();
+    // Only clear if a newer occurrence hasn't already taken the slot.
+    if (recurring.currentChildId === child.id) recurring.currentChildId = undefined;
     this.saveToDisk();
   }
 
@@ -511,7 +602,8 @@ export class TaskScheduler {
       fs.mkdirSync(PERSIST_DIR, { recursive: true });
       // Prune old completed/failed child tasks to prevent unbounded growth
       const tasks = Array.from(this.tasks.values()).filter((t) => {
-        if (t.parentRecurringId && (t.status === 'completed' || t.status === 'failed')) {
+        // 'cancelled' included: superseded instances would otherwise pile up forever.
+        if (t.parentRecurringId && (t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')) {
           const age = Date.now() - t.createdAt;
           return age < 7 * 24 * 60 * 60 * 1000; // keep for 7 days
         }
@@ -548,10 +640,31 @@ export class TaskScheduler {
         recurringList = (parsed as PersistedData).recurringTasks || [];
       }
 
+      const toResume: ScheduledTask[] = [];
+      const interrupted: ScheduledTask[] = [];
+
       // Restore one-time tasks
       for (const task of taskList) {
+        // Recurring children are never resumed as standalone tasks — the next
+        // cron occurrence covers them (no catch-up). A child that was mid-run
+        // is reported like any interrupted task.
+        if (task.parentRecurringId) {
+          if (task.status === 'executing' && task.executeAt >= now - STALE_THRESHOLD_MS) {
+            task.status = 'failed';
+            interrupted.push(task);
+          }
+          continue;
+        }
+
+        // Died mid-run: do NOT re-run (it may already have posted), report it.
+        if (task.status === 'executing') {
+          task.status = 'failed';
+          if (task.executeAt >= now - STALE_THRESHOLD_MS) interrupted.push(task);
+          continue;
+        }
+
         // Skip completed/cancelled/failed tasks
-        if (task.status !== 'pending') continue;
+        if (task.status !== 'pending' && task.status !== 'waiting') continue;
 
         // Skip tasks that are more than 24h overdue (stale)
         if (task.executeAt < now - STALE_THRESHOLD_MS) {
@@ -560,7 +673,8 @@ export class TaskScheduler {
         }
 
         this.tasks.set(task.id, task);
-        this.setTimer(task);
+        if (task.status === 'pending') this.setTimer(task);
+        else toResume.push(task);
       }
 
       // Restore recurring tasks
@@ -570,18 +684,33 @@ export class TaskScheduler {
         this.recurringTasks.set(recurring.id, recurring);
 
         if (recurring.status === 'active') {
-          // If there was a child task executing when process died, mark it failed
-          if (recurring.currentChildId) {
-            const child = taskList.find((t) => t.id === recurring.currentChildId);
-            if (child && (child.status === 'pending' || child.status === 'executing')) {
-              child.status = 'failed';
-            }
-            recurring.currentChildId = undefined;
-          }
+          // Any child from before the restart was handled above (dropped, or
+          // reported if it was mid-run) — the slot is free.
+          recurring.currentChildId = undefined;
 
           // Recompute next occurrence from now (no catch-up for missed occurrences)
           recurring.nextExecuteAt = nextCronOccurrence(recurring.cronExpr, recurring.timezone);
           this.setRecurringTimer(recurring);
+        }
+      }
+
+      if (toResume.length > 0 || interrupted.length > 0) {
+        // Defer past the constructor so callers finish wiring first; resume in
+        // original arrival order so the queue keeps its FIFO meaning.
+        toResume.sort((a, b) => (a.waitingSince ?? a.executeAt) - (b.waitingSince ?? b.executeAt));
+        this.restoreTimer = setTimeout(() => {
+          this.restoreTimer = undefined;
+          for (const task of toResume) void this.fireTask(task.id, true);
+          // Persist right away so the interrupted entries (not kept in memory)
+          // leave the file — a second crash must not report them again.
+          if (interrupted.length > 0) this.saveToDisk();
+          for (const task of interrupted) {
+            const bot = this.registry.get(task.botName);
+            if (bot) void this.notifyFailure(bot, task, '执行到一半时服务重启，任务被中断。为避免重复发送，没有自动重跑。');
+          }
+        }, 0);
+        if (interrupted.length > 0) {
+          this.logger.warn({ taskIds: interrupted.map((t) => t.id) }, 'Scheduled tasks interrupted by restart (not re-run)');
         }
       }
 
@@ -597,4 +726,39 @@ export class TaskScheduler {
       this.logger.error({ err }, 'Failed to load scheduled tasks from disk');
     }
   }
+}
+
+// --- Notice helpers ---
+
+/** Strip Feishu user/chat/union ids so notices never leak them. */
+export function redactIds(text: string): string {
+  return text
+    .replace(/\b(?:ou|oc|on)_[0-9A-Za-z]+/g, '')
+    .replace(/[(（]\s*[)）]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** label → first 【…】 heading in the prompt → truncated prompt; ids redacted. */
+export function taskDisplayName(task: Pick<ScheduledTask, 'label' | 'prompt'>): string {
+  const label = task.label?.replace(/\s*\(recurring\)$/, '').trim();
+  if (label) return redactIds(label) || '未命名任务';
+  const heading = task.prompt.match(/【([^】]{1,40})】/);
+  if (heading) {
+    const h = redactIds(heading[1]);
+    if (h) return h;
+  }
+  const p = redactIds(task.prompt);
+  if (!p) return '未命名任务';
+  return p.length > 30 ? `${p.slice(0, 30)}…` : p;
+}
+
+/** "11-25 11:00" in the app timezone. */
+export function formatScheduleTime(ms: number): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: getDefaultTimezone(),
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(new Date(ms));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  return `${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
 }

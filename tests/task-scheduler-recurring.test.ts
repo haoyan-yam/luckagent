@@ -2,7 +2,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { TaskScheduler } from '../src/scheduler/task-scheduler.js';
+
+// Isolate the persist file BEFORE importing the scheduler (PERSIST_FILE is
+// resolved at import time). Without this the suite read/rewrote the live
+// ~/.luckagent/scheduled-tasks.json while a production bridge may be writing it.
+process.env.SESSION_STORE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'task-scheduler-recurring-'));
+const { TaskScheduler } = await import('../src/scheduler/task-scheduler.js');
 import type { BotRegistry } from '../src/api/bot-registry.js';
 import type { Logger } from '../src/utils/logger.js';
 
@@ -20,7 +25,7 @@ vi.mock('../src/scheduler/cron-utils.js', () => ({
 import { nextCronOccurrence } from '../src/scheduler/cron-utils.js';
 const mockNextCron = vi.mocked(nextCronOccurrence);
 
-const PERSIST_DIR = path.join(os.homedir(), '.luckagent');
+const PERSIST_DIR = process.env.SESSION_STORE_DIR!;
 const PERSIST_FILE = path.join(PERSIST_DIR, 'scheduled-tasks.json');
 
 function createMockLogger(): Logger {
@@ -33,10 +38,13 @@ function createMockLogger(): Logger {
   } as unknown as Logger;
 }
 
-function createMockRegistry(botExists = true, isBusy = false): BotRegistry {
+function createMockRegistry(botExists = true): BotRegistry {
   const mockBridge = {
-    isBusy: vi.fn().mockReturnValue(isBusy),
-    executeApiTask: vi.fn().mockResolvedValue({ success: true }),
+    enqueueScheduledTask: vi.fn(async (_opts: unknown, q: { onStart?: () => void }) => {
+      q.onStart?.();
+      return { success: true, responseText: '' };
+    }),
+    cancelScheduledTask: vi.fn().mockReturnValue(false),
   };
   const mockSender = {
     sendTextNotice: vi.fn().mockResolvedValue(undefined),
@@ -274,12 +282,13 @@ describe('TaskScheduler - Recurring Tasks', () => {
     // The recurring task should have fired: check the bridge was called
     const bot = (registry.get as ReturnType<typeof vi.fn>).mock.results[0]?.value;
     if (bot) {
-      expect(bot.bridge.executeApiTask).toHaveBeenCalledWith(
+      expect(bot.bridge.enqueueScheduledTask).toHaveBeenCalledWith(
         expect.objectContaining({
           prompt: 'Do work',
           chatId: 'chat1',
           userId: 'scheduler',
         }),
+        expect.objectContaining({ taskId: expect.any(String) }),
       );
     }
 

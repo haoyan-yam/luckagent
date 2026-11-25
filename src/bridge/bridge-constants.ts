@@ -1,4 +1,6 @@
 export const MAX_QUEUE_SIZE = 5;
+/** Per-chat cap on scheduled tasks waiting in the queue (separate from user messages). */
+export const MAX_SCHEDULED_QUEUE_SIZE = 10;
 export const IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 export const SPONTANEOUS_COALESCE_MS = 30 * 1000;
 export const SPONTANEOUS_SNIPPET_MAX_CHARS = 4000;

@@ -43,6 +43,7 @@ import {
   IDLE_TIMEOUT_MS,
   IDLE_TIMEOUT_MESSAGE,
   MAX_QUEUE_SIZE,
+  MAX_SCHEDULED_QUEUE_SIZE,
   SPONTANEOUS_COALESCE_MS,
   TASK_TIMEOUT_MESSAGE,
 } from './bridge-constants.js';
@@ -162,6 +163,52 @@ export interface ApiTaskResult {
   error?: string;
 }
 
+/** Why a scheduled task never started (it stayed in the chat queue and was removed). */
+export type ScheduledWaitError = 'wait_timeout' | 'queue_full' | 'cancelled';
+
+export interface ScheduledRunResult extends ApiTaskResult {
+  /** Set only when the task never started; absent once it actually ran. */
+  waitError?: ScheduledWaitError;
+  /** Items (queued + running) ahead of this task when it gave up waiting. */
+  aheadCount?: number;
+}
+
+export interface ScheduledEnqueueOptions {
+  /** Scheduler task id — used by cancelScheduledTask to find the queue item. */
+  taskId: string;
+  /** Give up (waitError 'wait_timeout') if the task has not started within this many ms. */
+  maxWaitMs: number;
+  /** Fired synchronously the moment the task is admitted and starts executing. */
+  onStart?: () => void;
+}
+
+/**
+ * [design-note W] One slot in a chat's FIFO. User messages and scheduled tasks share a single
+ * queue so "whoever arrived first runs first" falls out of insertion order —
+ * no timestamp comparison across two queues (Feishu createTime is optional,
+ * coalesced messages blur it, and clocks differ).
+ */
+type QueueItem =
+  | { kind: 'message'; msg: IncomingMessage }
+  | {
+      kind: 'scheduled';
+      taskId: string;
+      options: ApiTaskOptions;
+      enqueuedAt: number;
+      timer?: ReturnType<typeof setTimeout>;
+      onStart?: () => void;
+      resolve: (r: ScheduledRunResult) => void;
+    };
+
+type ScheduledQueueItem = Extract<QueueItem, { kind: 'scheduled' }>;
+
+function countQueuedMessages(queue: QueueItem[]): number {
+  return queue.filter((i) => i.kind === 'message').length;
+}
+
+/** Node clamps setTimeout delays above 2^31-1 ms to 1 ms — cap explicitly. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 export interface ActivityEventData {
   type: 'task_started' | 'task_completed' | 'task_failed';
   botName: string;
@@ -221,7 +268,7 @@ export class MessageBridge {
   //    覆盖它，导致选择卡 @ 错人。2026-07-20 某客户群实测：甲的任务弹选择卡却 @ 到了乙
   //    （乙在任务进行中插了句话，把「最后发言人」覆盖成了他）。
   private lastTaskRequester = new Map<string, { userId: string; chatType: string }>();
-  private messageQueues = new Map<string, IncomingMessage[]>(); // per-chatId message queue
+  private messageQueues = new Map<string, QueueItem[]>(); // per-chatId FIFO: user messages + scheduled tasks
   private pendingBatches = new Map<string, PendingBatch>(); // media debounce batches
   /**
    * Stage 2 — persistent executor pool. Lazy-created on first acquire when
@@ -328,6 +375,7 @@ export class MessageBridge {
       (chatId, reason) => this.releaseChatExecutor(chatId, reason),
       (chatId) => this.listSessionsForChat(chatId),
       (chatId, sessionId) => this.applyResume(chatId, sessionId),
+      (chatId) => this.scheduledQueueCount(chatId),
     );
 
     this.outputHandler = new OutputHandler(logger, sender, this.outputsManager);
@@ -507,7 +555,99 @@ export class MessageBridge {
   getRestartActivity(): { active: number; queued: number } {
     const active = new Set([...this.runningTasks.keys(), ...this.admitting.keys(), ...this.continuationTasks.keys()]);
     for (const executor of this.persistentRegistry?.list() || []) if (executor.hasActiveTurn) active.add(executor.chatId);
-    return { active: active.size, queued: [...this.messageQueues.values()].reduce((n, q) => n + q.length, 0) + this.pendingBatches.size };
+    // Only user messages count as "queued": they live in memory and a restart
+    // would lose them. Scheduled tasks are persisted as 'waiting' by the
+    // scheduler and re-enqueued after restart, so they must not block it.
+    const queuedMessages = [...this.messageQueues.values()]
+      .reduce((n, q) => n + q.filter((i) => i.kind === 'message').length, 0);
+    return { active: active.size, queued: queuedMessages + this.pendingBatches.size };
+  }
+
+  /** Number of scheduled tasks waiting in this chat's queue. */
+  scheduledQueueCount(chatId: string): number {
+    return (this.messageQueues.get(chatId) || []).filter((i) => i.kind === 'scheduled').length;
+  }
+
+  /**
+   * Run a scheduled task as soon as the chat is idle, in FIFO order with user
+   * messages. Resolves with the task's ApiTaskResult once it has run, or with
+   * `waitError` set if it never started (timeout / queue full / cancelled).
+   *
+   * Enqueue + idle check + admission happen synchronously (no await), so a
+   * user message arriving in between can neither collide with nor jump it.
+   */
+  enqueueScheduledTask(options: ApiTaskOptions, opts: ScheduledEnqueueOptions): Promise<ScheduledRunResult> {
+    const { chatId } = options;
+    return new Promise<ScheduledRunResult>((resolve) => {
+      const queue = this.messageQueues.get(chatId) || [];
+      if (queue.filter((i) => i.kind === 'scheduled').length >= MAX_SCHEDULED_QUEUE_SIZE) {
+        this.logger.warn({ chatId, taskId: opts.taskId, size: queue.length }, 'MessageBridge: scheduled queue full');
+        resolve({
+          success: false, responseText: '', error: 'Scheduled task queue is full',
+          waitError: 'queue_full', aheadCount: queue.length + (this.isBusy(chatId) ? 1 : 0),
+        });
+        return;
+      }
+      const item: ScheduledQueueItem = {
+        kind: 'scheduled', taskId: opts.taskId, options, enqueuedAt: Date.now(), onStart: opts.onStart, resolve,
+      };
+      item.timer = setTimeout(() => {
+        const q = this.messageQueues.get(chatId);
+        const idx = q ? q.indexOf(item) : -1;
+        if (idx < 0) return; // already started or removed
+        q!.splice(idx, 1);
+        if (q!.length === 0) this.messageQueues.delete(chatId);
+        this.logger.warn({ chatId, taskId: opts.taskId, waitedMs: Date.now() - item.enqueuedAt }, 'MessageBridge: scheduled task wait timeout');
+        resolve({
+          success: false, responseText: '', error: 'Timed out waiting for the chat to become idle',
+          waitError: 'wait_timeout', aheadCount: idx + (this.isBusy(chatId) ? 1 : 0),
+        });
+      }, Math.min(Math.max(0, opts.maxWaitMs), MAX_TIMER_MS));
+      queue.push(item);
+      this.messageQueues.set(chatId, queue);
+      if (this.isBusy(chatId)) {
+        this.audit.log({ event: 'task_queued', botName: this.config.name, chatId, userId: options.userId || 'scheduler', prompt: options.prompt, meta: { position: queue.length, scheduledTaskId: opts.taskId } });
+      }
+      this.drainIfIdle(chatId);
+    });
+  }
+
+  /** Remove a not-yet-started scheduled task from the queue. Returns false if it is not queued. */
+  cancelScheduledTask(chatId: string, taskId: string): boolean {
+    const q = this.messageQueues.get(chatId);
+    if (!q) return false;
+    const idx = q.findIndex((i) => i.kind === 'scheduled' && i.taskId === taskId);
+    if (idx < 0) return false;
+    const item = q[idx] as ScheduledQueueItem;
+    q.splice(idx, 1);
+    if (q.length === 0) this.messageQueues.delete(chatId);
+    if (item.timer) clearTimeout(item.timer);
+    item.resolve({ success: false, responseText: '', error: 'Cancelled while waiting', waitError: 'cancelled' });
+    return true;
+  }
+
+  /** Start the queue head if nothing is running or being admitted for this chat. */
+  private drainIfIdle(chatId: string): void {
+    if (!this.isBusy(chatId) && (this.messageQueues.get(chatId)?.length ?? 0) > 0) {
+      this.processQueue(chatId);
+    }
+  }
+
+  /** Admit synchronously and run a dequeued scheduled task, settling its promise. */
+  private startScheduledItem(item: ScheduledQueueItem): void {
+    if (item.timer) clearTimeout(item.timer);
+    const release = this.admit(item.options.chatId);
+    try {
+      item.onStart?.();
+    } catch (err) {
+      this.logger.warn({ err, taskId: item.taskId }, 'MessageBridge: scheduled onStart threw');
+    }
+    this.executeApiTaskInner(item.options)
+      .then(
+        (r) => item.resolve(r),
+        (err) => item.resolve({ success: false, responseText: '', error: String(err?.message || err) }),
+      )
+      .finally(release);
   }
 
   /** Stop a running task for the given chatId. Returns true if a task was stopped. */
@@ -529,9 +669,13 @@ export class MessageBridge {
   clearChatQueue(chatId: string): number {
     const queue = this.messageQueues.get(chatId);
     if (!queue || queue.length === 0) return 0;
-    const cleared = queue.length;
-    this.messageQueues.delete(chatId);
-    this.logger.info({ chatId, cleared }, 'MessageBridge: cleared chat queue');
+    // Scheduled tasks survive /stop and /reset (product decision 2026-11-25):
+    // stopping the current turn is not a request to drop a reminder.
+    const kept = queue.filter((i) => i.kind === 'scheduled');
+    const cleared = queue.length - kept.length;
+    if (kept.length > 0) this.messageQueues.set(chatId, kept);
+    else this.messageQueues.delete(chatId);
+    if (cleared > 0) this.logger.info({ chatId, cleared, keptScheduled: kept.length }, 'MessageBridge: cleared chat queue');
     return cleared;
   }
 
@@ -1607,7 +1751,11 @@ export class MessageBridge {
     if (queue.length === 0) {
       this.messageQueues.delete(chatId);
     }
-    this.executeQuery(next).catch((err) => {
+    if (next.kind === 'scheduled') {
+      this.startScheduledItem(next);
+      return;
+    }
+    this.executeQuery(next.msg).catch((err) => {
       this.logger.error({ err, chatId }, 'Error processing queued message');
       if (!/abort/i.test(String(err?.message))) {
         this.sender.sendTextNotice(chatId, '❌ 排队消息处理失败', `${String(err?.message || err).slice(0, 300)}\n\n请把该消息重发一次。`, 'red').catch(() => {});
@@ -1753,8 +1901,10 @@ export class MessageBridge {
       // queue — a user can still refine their pending message when full.
       const tail = queue[queue.length - 1];
       // [design-note P] 追加 parentId 相等判断：引用不同消息的排队消息不合并（各注入各的引文）
-      if (tail && tail.userId === msg.userId && tail.parentId === msg.parentId) {
-        queue[queue.length - 1] = mergeSameSenderMessages(tail, msg);
+      // Only merge into a MESSAGE tail: a scheduled task between two messages
+      // from the same sender keeps them apart so FIFO order stays truthful.
+      if (tail && tail.kind === 'message' && tail.msg.userId === msg.userId && tail.msg.parentId === msg.parentId) {
+        queue[queue.length - 1] = { kind: 'message', msg: mergeSameSenderMessages(tail.msg, msg) };
         this.messageQueues.set(chatId, queue);
         this.audit.log({ event: 'task_queued_merged', botName: this.config.name, chatId, userId: msg.userId, prompt: msg.text, meta: { position: queue.length } });
         await this.sender.sendTextNotice(
@@ -1766,7 +1916,9 @@ export class MessageBridge {
         return;
       }
 
-      if (queue.length >= MAX_QUEUE_SIZE) {
+      // The cap counts user messages only — queued scheduled tasks have their
+      // own cap (MAX_SCHEDULED_QUEUE_SIZE) and must not crowd users out.
+      if (countQueuedMessages(queue) >= MAX_QUEUE_SIZE) {
         await this.sender.sendTextNotice(
           chatId,
           '⏳ Queue Full',
@@ -1775,7 +1927,7 @@ export class MessageBridge {
         );
         return;
       }
-      queue.push(msg);
+      queue.push({ kind: 'message', msg });
       this.messageQueues.set(chatId, queue);
       this.audit.log({ event: 'task_queued', botName: this.config.name, chatId, userId: msg.userId, prompt: msg.text, meta: { position: queue.length } });
       await this.sender.sendTextNotice(
@@ -2032,8 +2184,8 @@ export class MessageBridge {
     // 起跑，下载完成后 nextTurn 撞车被静默吃掉。
     if (this.isBusy(chatId)) {
       const queue = this.messageQueues.get(chatId) || [];
-      if (queue.length < MAX_QUEUE_SIZE) {
-        queue.push(merged);
+      if (countQueuedMessages(queue) < MAX_QUEUE_SIZE) {
+        queue.push({ kind: 'message', msg: merged });
         this.messageQueues.set(chatId, queue);
         this.sender.sendTextNotice(chatId, '📋 Queued', `Your ${batch.messages.length} media message(s) have been queued.`, 'blue')
           .catch(() => {});
@@ -2066,7 +2218,13 @@ export class MessageBridge {
     const token = Symbol('admission');
     this.admitting.set(chatId, token);
     return () => {
-      if (this.admitting.get(chatId) === token) this.admitting.delete(chatId);
+      if (this.admitting.get(chatId) !== token) return;
+      this.admitting.delete(chatId);
+      // Idle safety net: the normal path drains in the turn's finally (while
+      // still admitted), but a turn ended by /stop skips that drain — stopTask
+      // already removed it from runningTasks — leaving anything that queued
+      // during the wind-down stranded until some unrelated message arrived.
+      this.drainIfIdle(chatId);
     };
   }
 
@@ -3375,6 +3533,11 @@ export class MessageBridge {
     this.pendingBetweenTurnQuestions.clear();
     this.recentQuestionCard.clear();
     this.exitPlanCardsShown.clear();
+    // Scheduled items are persisted as 'waiting' by the scheduler (destroyed
+    // first in index.ts) and re-enqueued after restart — just stop their timers.
+    for (const q of this.messageQueues.values()) {
+      for (const item of q) if (item.kind === 'scheduled' && item.timer) clearTimeout(item.timer);
+    }
     this.messageQueues.clear();
     this.sessionManager.destroy();
     // Tear down persistent executors (Stage 2). This is the one inherently
