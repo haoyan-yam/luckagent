@@ -46,10 +46,39 @@ _env_val() {  # _env_val KEY FILE — last assignment wins, quotes stripped (dot
 # The host may sit in another zone (e.g. a US server). Export TZ so the CLI and
 # a freshly spawned pm2 daemon (which stamps log_date_format) use the app zone.
 # An already-running pm2 daemon keeps its old TZ until `pm2 kill`.
+# Only IANA names are accepted (same rule as src/utils/timezone.ts): "GMT+8" and
+# "+08:00" are POSIX TZ strings with the sign inverted — they'd make `date` and
+# every child process run on UTC-8. Invalid values fall back to Asia/Shanghai.
+_canon_tz() {  # _canon_tz NAME — print the usable zone name, or fail
+  local tz="$1" zdir="${TZDIR:-/usr/share/zoneinfo}" hit
+  [[ "$tz" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$ ]] || return 1
+  if [[ ! -d "$zdir" ]]; then
+    # No tz database to check against: at least refuse GMT±N / UTC±N.
+    [[ "$tz" =~ ^([Gg][Mm][Tt]|[Uu][Tt][Cc])[+-] ]] && return 1
+    printf '%s' "$tz"; return 0
+  fi
+  if [[ -f "$zdir/$tz" ]]; then printf '%s' "$tz"; return 0; fi
+  # Case-insensitive retry ("asia/shanghai" on a case-sensitive Linux fs).
+  hit="$(cd "$zdir" 2>/dev/null && find . -type f -ipath "./$tz" 2>/dev/null | head -1)"
+  [[ -n "$hit" ]] || return 1
+  printf '%s' "${hit#./}"
+}
+_app_tz_key=LUCKAGENT_TIMEZONE
 _app_tz="${LUCKAGENT_TIMEZONE:-$(_env_val LUCKAGENT_TIMEZONE "$LUCKAGENT_HOME/.env" || true)}"
-[[ -z "$_app_tz" ]] && _app_tz="${SCHEDULE_TIMEZONE:-$(_env_val SCHEDULE_TIMEZONE "$LUCKAGENT_HOME/.env" || true)}"
-export TZ="${_app_tz:-Asia/Shanghai}"
-unset _app_tz
+if [[ -z "$_app_tz" ]]; then
+  _app_tz_key=SCHEDULE_TIMEZONE
+  _app_tz="${SCHEDULE_TIMEZONE:-$(_env_val SCHEDULE_TIMEZONE "$LUCKAGENT_HOME/.env" || true)}"
+fi
+_app_tz="${_app_tz#"${_app_tz%%[![:space:]]*}"}"; _app_tz="${_app_tz%"${_app_tz##*[![:space:]]}"}"
+if [[ -z "$_app_tz" ]]; then
+  export TZ=Asia/Shanghai
+elif _canon="$(_canon_tz "$_app_tz")"; then
+  export TZ="$_canon"
+else
+  echo "[luckagent] invalid timezone ${_app_tz_key}=${_app_tz}, falling back to Asia/Shanghai (use an IANA name, not GMT+8 / +08:00)" >&2
+  export TZ=Asia/Shanghai
+fi
+unset _app_tz _app_tz_key _canon
 
 _load_bridge_api_config() {
   local envf="$LUCKAGENT_HOME/.env"
@@ -357,6 +386,8 @@ elif d.get("extensionOutdated"):
   fi
   info "Restarting Luckagent..."
   _write_restart_breadcrumb
+  _sync_pm2_launchd_tz
+  _ensure_pm2_daemon_tz
   # 从配置文件重启：重新求值 ecosystem.config.cjs 的 env（PATH 里的 venv 等），未启动的会拉起
   pm2 restart "$LUCKAGENT_HOME/ecosystem.config.cjs" 2>/dev/null || pm2 start "$LUCKAGENT_HOME/ecosystem.config.cjs"
   pm2 save --force 2>/dev/null || true
@@ -376,7 +407,110 @@ _write_restart_breadcrumb() {
   printf '{"restartedAt": %s}\n' "$(date +%s)" > "$dir/last-restart.json" 2>/dev/null || true
 }
 
-cmd_start()   { pm2 start "$LUCKAGENT_HOME/ecosystem.config.cjs"; pm2 save --force 2>/dev/null || true; }
+# --- pm2 daemon timezone ---------------------------------------------------
+# In fork mode the pm2 *daemon* (God) stamps log_date_format onto every
+# out.log/error.log line, in the daemon's own zone — not the app's. The daemon
+# takes TZ from whoever spawned it: our CLI exports the app zone, but launchd at
+# boot (pm2 startup) or a bare `pm2 ls` from a plain shell spawns it on the host
+# zone, and it keeps that zone until `pm2 kill`.
+#
+# macOS won't show another process's environment, so we read the zone off the
+# daemon itself: at startup it writes "Time : <Date.toString()>" (e.g.
+# "... GMT+0800 (China Standard Time)") to pm2.log. We match that block to the
+# running daemon by its start time and compare its UTC offset with the app zone's.
+#
+# Prints: ok | mismatch <daemon offset> <app offset> | none (no daemon) | unknown
+_pm2_daemon_tz_state() {
+  local pm2home="${PM2_HOME:-$HOME/.pm2}" pid start
+  pid="$(cat "$pm2home/pm2.pid" 2>/dev/null || true)"
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then echo none; return 0; fi
+  command -v python3 >/dev/null 2>&1 || { echo unknown; return 0; }
+  start="$(TZ=UTC LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null || true)"
+  python3 - "$pm2home/pm2.log" "$start" "$TZ" <<'PY' 2>/dev/null || echo unknown
+import os, re, sys
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+log, start, app_tz = sys.argv[1], sys.argv[2].strip(), sys.argv[3]
+try:
+    started = datetime.strptime(" ".join(start.split()), "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+    with open(log, "rb") as f:
+        f.seek(max(0, os.path.getsize(log) - 512 * 1024))
+        tail = f.read().decode("utf-8", "replace")
+except Exception:
+    print("unknown"); sys.exit(0)
+# Last "Time : Wed Dec 02 2026 15:54:03 GMT+0800 (...)" line of a daemon-start block.
+hits = re.findall(r"PM2 log: Time\s+: \w{3} (\w{3} \d{2} \d{4} \d{2}:\d{2}:\d{2}) GMT([+-]\d{4})", tail)
+if not hits:
+    print("unknown"); sys.exit(0)
+stamp, off = hits[-1]
+when = datetime.strptime(f"{stamp} {off}", "%b %d %Y %H:%M:%S %z")
+if abs((when - started).total_seconds()) > 300:
+    print("unknown"); sys.exit(0)  # that block belongs to an older daemon
+app_off = when.astimezone(ZoneInfo(app_tz)).strftime("%z")
+daemon_off = when.strftime("%z")
+print("ok" if app_off == daemon_off else f"mismatch {daemon_off} {app_off}")
+PY
+}
+
+# Respawn the pm2 daemon under the app zone if it's running on another one.
+# save → kill → resurrect, so any non-Luckagent pm2 apps come back too. An
+# empty daemon (e.g. spawned by a bare `pm2 ls`) is just killed: saving its
+# empty list would wipe dump.pm2, which boot-time resurrect depends on.
+_ensure_pm2_daemon_tz() {
+  local state; state="$(_pm2_daemon_tz_state)"
+  [[ "$state" == mismatch* ]] || return 0
+  local _m d a n; read -r _m d a <<<"$state"
+  warn "pm2 守护进程运行在 UTC${d}，应用时区是 ${TZ}（UTC${a}）——日志时间戳会错。重启 pm2 守护进程以对齐..."
+  n="$(pm2 jlist 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null || echo unknown)"
+  if [[ "$n" == 0 ]]; then
+    pm2 kill >/dev/null 2>&1 || true
+    return 0
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] || { warn "读不到 pm2 进程列表，跳过守护进程重启——稍后手动 pm2 save && pm2 kill && pm2 resurrect"; return 0; }
+  pm2 save --force >/dev/null 2>&1 || true
+  pm2 kill >/dev/null 2>&1 || true
+  pm2 resurrect >/dev/null 2>&1 || true
+}
+
+# Scoped restarts don't recycle the daemon (that would bounce every process); just say so.
+_warn_pm2_daemon_tz() {
+  local state; state="$(_pm2_daemon_tz_state)"
+  [[ "$state" == mismatch* ]] || return 0
+  local _m d a; read -r _m d a <<<"$state"
+  warn "pm2 守护进程运行在 UTC${d}，应用时区是 ${TZ}（UTC${a}），日志时间戳会错——执行 luckagent restart --all 修正。"
+}
+
+# Boot path: launchd runs `pm2 resurrect` with only the plist's environment, so
+# the daemon would come up on the host zone. Keep TZ in the pm2 LaunchAgent in
+# sync with the app zone (takes effect at next boot).
+_sync_pm2_launchd_tz() {
+  [[ "$(uname -s)" == Darwin ]] || return 0
+  local pb=/usr/libexec/PlistBuddy f cur
+  [[ -x "$pb" ]] || return 0
+  for f in "$HOME"/Library/LaunchAgents/*pm2*.plist /Library/LaunchDaemons/*pm2*.plist; do
+    [[ -f "$f" ]] || continue
+    cur="$("$pb" -c "Print :EnvironmentVariables:TZ" "$f" 2>/dev/null || true)"
+    [[ "$cur" == "$TZ" ]] && continue
+    if [[ ! -w "$f" ]]; then
+      warn "pm2 开机自启配置 $f 不可写，开机后日志时间戳会按本机时区。修正: sudo $pb -c \"Add :EnvironmentVariables:TZ string $TZ\" \"$f\"（已存在则把 Add 换成 Set）"
+      continue
+    fi
+    "$pb" -c "Print :EnvironmentVariables" "$f" >/dev/null 2>&1 \
+      || "$pb" -c "Add :EnvironmentVariables dict" "$f" >/dev/null 2>&1 || true
+    if [[ -n "$cur" ]]; then
+      "$pb" -c "Set :EnvironmentVariables:TZ $TZ" "$f" >/dev/null 2>&1 || true
+    else
+      "$pb" -c "Add :EnvironmentVariables:TZ string $TZ" "$f" >/dev/null 2>&1 || true
+    fi
+    info "pm2 开机自启配置已写入 TZ=${TZ}（${f}）"
+  done
+}
+
+cmd_start()   {
+  _sync_pm2_launchd_tz
+  _ensure_pm2_daemon_tz
+  pm2 start "$LUCKAGENT_HOME/ecosystem.config.cjs"; pm2 save --force 2>/dev/null || true
+}
 cmd_stop()    {
   case "${1:-}" in
     --all)  pm2 stop luckagent-bridge luckagent-core ;;
@@ -390,10 +524,11 @@ cmd_restart() {
   # env，配置文件里新增的 PATH（如 ~/.luckagent/venv/bin）永远带不上；从配置文件 restart
   # 会重新求值 env（pm2 7 实测），--only 限定进程，未启动的进程会被顺带拉起。
   local eco="$LUCKAGENT_HOME/ecosystem.config.cjs"
+  _sync_pm2_launchd_tz
   case "${1:-}" in
-    --all)  pm2 restart "$eco" ;;
-    --core) pm2 restart "$eco" --only luckagent-core ;;
-    *)      pm2 restart "$eco" --only luckagent-bridge ;;
+    --all)  _ensure_pm2_daemon_tz; pm2 restart "$eco" ;;
+    --core) _warn_pm2_daemon_tz; pm2 restart "$eco" --only luckagent-core ;;
+    *)      _warn_pm2_daemon_tz; pm2 restart "$eco" --only luckagent-bridge ;;
   esac
 }
 cmd_logs()    {
@@ -427,7 +562,7 @@ cmd_doctor() {
     esac
   done
 
-  LUCKAGENT_HOME="$LUCKAGENT_HOME" python3 - "$json" <<'PY'
+  LUCKAGENT_PM2_DAEMON_TZ="$(_pm2_daemon_tz_state)" LUCKAGENT_HOME="$LUCKAGENT_HOME" python3 - "$json" <<'PY'
 import json
 import os
 import shutil
@@ -532,7 +667,7 @@ except Exception:
     _tz_off, _tz_ok = None, False
 check("app_timezone", _tz_ok, "ok" if _tz_ok else "app_timezone_invalid",
       f"App timezone {_tz} (UTC{_tz_off[:3] + ':' + _tz_off[3:] if _tz_off else '?'}, from {_tz_key or 'default'}); host zone {_host_tz()}",
-      "" if _tz_ok else "Set LUCKAGENT_TIMEZONE in .env to a valid IANA name such as Asia/Shanghai (not GMT+8), then `luckagent restart --all`.",
+      "" if _tz_ok else "Set LUCKAGENT_TIMEZONE in .env to a valid IANA name such as Asia/Shanghai (not GMT+8 / +08:00); until then everything falls back to Asia/Shanghai. Then `luckagent restart --all`.",
       False, {"timezone": _tz, "source": _tz_key or "default", "utcOffset": _tz_off, "hostTimezone": _host_tz()})
 
 pm2 = shutil.which("pm2")
@@ -562,6 +697,15 @@ check("pm2_runtime", pm2_ok, "pm2_wrong_cwd_or_offline" if not pm2_ok else "ok",
       "Run from the desired runtime: pm2 delete luckagent-bridge; cd $LUCKAGENT_HOME; pm2 start ecosystem.config.cjs --update-env.",
       True,
       pm2_data)
+
+_pm2_tz_state = os.environ.get("LUCKAGENT_PM2_DAEMON_TZ", "unknown").split()
+_pm2_tz_ok = _pm2_tz_state[:1] != ["mismatch"]
+check("pm2_daemon_timezone", _pm2_tz_ok, "ok" if _pm2_tz_ok else "pm2_daemon_timezone_mismatch",
+      (f"PM2 daemon runs on UTC{_pm2_tz_state[1]} but the app zone is {_tz} (UTC{_pm2_tz_state[2]}); out.log/error.log line timestamps are stamped by the daemon and will be off."
+       if not _pm2_tz_ok else f"PM2 daemon timezone: {_pm2_tz_state[0] if _pm2_tz_state else 'unknown'}."),
+      "" if _pm2_tz_ok else "Run `luckagent restart --all` (respawns the pm2 daemon under the app zone and writes TZ into the pm2 launchd plist).",
+      True,
+      {"state": _pm2_tz_state[0] if _pm2_tz_state else "unknown", "daemonOffset": _pm2_tz_state[1] if len(_pm2_tz_state) > 1 else None})
 
 api_port = env("API_PORT", "9100")
 api_secret = env("API_SECRET", "changeme")
@@ -1541,6 +1685,7 @@ case "${1:-}" in
   logs|log)     shift; cmd_logs "$@" ;;
   status|st)    cmd_status ;;
   doctor)       shift; cmd_doctor "$@" ;;
+  sync-pm2-tz)  _sync_pm2_launchd_tz ;;   # internal: used by install.sh after `pm2 startup`
   netcheck|net) bash "$LUCKAGENT_HOME/scripts/net-check.sh" --report ;;
   bots|b|bot|talk|t|schedule|sched|sc|peers|p|stats|metrics|m|voice|v|teams|team|health|h)
                 cmd_bridge_api "$@" ;;

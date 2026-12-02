@@ -109,8 +109,8 @@ luckagent logs -n 200     # 先回放最近 200 行
 
 所有时间按全局时区 `LUCKAGENT_TIMEZONE`（默认 `Asia/Shanghai`）计算，与本机系统时区无关。先跑 `luckagent doctor`，看 `app_timezone` 一项显示的时区对不对：
 
-- **时区不对**：在 `.env` 里设 `LUCKAGENT_TIMEZONE=Asia/Shanghai`（IANA 名称，不要写 `GMT+8`），再执行 `luckagent restart --all`；
-- **只有日志行开头的时间不对**：这个时间由 pm2 守护进程生成，守护进程启动后不会跟着变。空闲时执行一次 `pm2 kill && luckagent start`（会中断正在运行的 bot 会话）；
+- **时区不对**：在 `.env` 里设 `LUCKAGENT_TIMEZONE=Asia/Shanghai`（IANA 名称，不要写 `GMT+8`、`UTC+8` 或 `+08:00`——这些写法会被拒绝并回退到 `Asia/Shanghai`），再执行 `luckagent restart --all`；
+- **只有日志行开头的时间不对**：这个时间由 pm2 守护进程按它自己的时区生成。开机自启（launchd）或在普通终端里直接敲 `pm2 ls` 拉起的守护进程会落在本机时区。`luckagent doctor` 的 `pm2_daemon_timezone` 一项会报出来；`luckagent start` / `restart --all` / `update` 检测到不一致会自动重启守护进程（先 `pm2 save` 再 `resurrect`，其他 pm2 应用一并恢复；会中断正在运行的 bot 会话），并把 `TZ` 写进 pm2 的 launchd 开机配置，下次开机就是对的。单独 `restart`（只重启 bridge 或 core）只提示不处理；
 - **管理台时间不对**：管理台按服务器的全局时区显示，不跟浏览器所在时区，页头会注明当前时区。升级后刷新已打开的页面。
 
 ## 管理台打不开或登录失败

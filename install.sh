@@ -677,8 +677,9 @@ fi
 # ============================================================
 if [[ "$NO_SYSTEM" != "true" ]]; then
   info "用 PM2 启动 luckagent-bridge + luckagent-core ..."
-  pm2 start ecosystem.config.cjs
-  pm2 save --force >/dev/null 2>&1 || true
+  # 走 CLI 的 start：它按 LUCKAGENT_TIMEZONE 导出 TZ 再拉起 pm2 守护进程——直接 pm2 start
+  # 时守护进程会落在本机时区，out.log / error.log 的行首时间戳就跟应用时区对不上。
+  LUCKAGENT_HOME="$LUCKAGENT_HOME" bash "$LUCKAGENT_HOME/bin/luckagent" start
 
   # ---- 开机自启（真实事故：macOS 半夜自动更新重启后 bot 离线一整个上午，
   # 因为 pm2 startup 从没被执行过——它需要 sudo，不能默默代跑，所以在这里问）----
@@ -689,6 +690,8 @@ if [[ "$NO_SYSTEM" != "true" ]]; then
     if ask_yn "配置开机自启？（推荐：系统更新/断电重启后自动拉起 bot，需要输入密码）" y; then
       if sudo env PATH="$PATH" "$(command -v pm2)" startup launchd -u "$(whoami)" --hp "$HOME"; then
         pm2 save --force >/dev/null 2>&1 || true
+        # 开机时 launchd 只带 plist 里的环境，把应用时区写进去，守护进程才不会落在本机时区
+        LUCKAGENT_HOME="$LUCKAGENT_HOME" bash "$LUCKAGENT_HOME/bin/luckagent" sync-pm2-tz || true
         success "开机自启已配置（launchd）"
       else
         warn "开机自启配置失败——稍后手动: pm2 startup（按提示执行 sudo 命令）→ pm2 save"

@@ -251,7 +251,7 @@ export async function handleTaskRoutes(
           botName, chatId, prompt, cronExpr, timezone, sendCards, label,
         });
       } catch (err: any) {
-        jsonResponse(res, 400, { error: `无效的 cron 表达式或参数: ${err?.message || err}` });
+        jsonResponse(res, 400, { error: `无效的 cron 表达式、时区或参数: ${err?.message || err}` });
         return true;
       }
       jsonResponse(res, 201, {
@@ -338,13 +338,19 @@ export async function handleTaskRoutes(
       return true;
     }
 
-    const updatedRecurring = scheduler.updateRecurring(id, {
-      prompt: body.prompt as string | undefined,
-      cronExpr: body.cronExpr as string | undefined,
-      timezone: body.timezone as string | undefined,
-      label: body.label as string | undefined,
-      sendCards: body.sendCards as boolean | undefined,
-    });
+    let updatedRecurring;
+    try {
+      updatedRecurring = scheduler.updateRecurring(id, {
+        prompt: body.prompt as string | undefined,
+        cronExpr: body.cronExpr as string | undefined,
+        timezone: body.timezone as string | undefined,
+        label: body.label as string | undefined,
+        sendCards: body.sendCards as boolean | undefined,
+      });
+    } catch (err: any) {
+      jsonResponse(res, 400, { error: `无效的 cron 表达式或时区: ${err?.message || err}` });
+      return true;
+    }
 
     if (updatedRecurring) {
       jsonResponse(res, 200, {

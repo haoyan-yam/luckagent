@@ -196,6 +196,49 @@ describe('TaskScheduler - Recurring Tasks', () => {
     scheduler.destroy();
   });
 
+  it('rejects UTC-offset / GMT±N timezones on create (sign-inversion trap)', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    for (const tz of ['+08:00', '-0500', 'GMT+8', 'UTC+8', 'Not/AZone']) {
+      expect(() => scheduler.scheduleRecurring({
+        botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 8 * * *', timezone: tz,
+      })).toThrow('Invalid timezone');
+    }
+    expect(scheduler.listRecurringTasks()).toHaveLength(0);
+    scheduler.destroy();
+  });
+
+  it('canonicalises timezone case on create', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    const r = scheduler.scheduleRecurring({
+      botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 8 * * *', timezone: 'america/new_york',
+    });
+    expect(r.timezone).toBe('America/New_York');
+    scheduler.destroy();
+  });
+
+  it('rejects an invalid timezone on update without mutating the task', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    const r = scheduler.scheduleRecurring({
+      botName: 'b', chatId: 'c', prompt: 'old', cronExpr: '0 8 * * *', timezone: 'Asia/Tokyo',
+    });
+    expect(() => scheduler.updateRecurring(r.id, { prompt: 'new', timezone: '+08:00' }))
+      .toThrow('Invalid timezone');
+    const after = scheduler.getRecurringTask(r.id)!;
+    expect(after.timezone).toBe('Asia/Tokyo');
+    expect(after.prompt).toBe('old');
+    scheduler.destroy();
+  });
+
+  it('treats a blank timezone on update as unchanged', () => {
+    const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
+    const r = scheduler.scheduleRecurring({
+      botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 8 * * *', timezone: 'Asia/Tokyo',
+    });
+    expect(scheduler.updateRecurring(r.id, { timezone: '' })?.timezone).toBe('Asia/Tokyo');
+    expect(scheduler.updateRecurring(r.id, { timezone: 'europe/london' })?.timezone).toBe('Europe/London');
+    scheduler.destroy();
+  });
+
   it('rejects updating with invalid cron', () => {
     const scheduler = new TaskScheduler(createMockRegistry(), createMockLogger());
     const recurring = scheduler.scheduleRecurring({

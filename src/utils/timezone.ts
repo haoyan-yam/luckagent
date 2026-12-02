@@ -12,13 +12,32 @@ import * as fs from 'node:fs';
  */
 export const FALLBACK_TIMEZONE = 'Asia/Shanghai';
 
-export function isValidTimezone(tz: string): boolean {
+/**
+ * Canonical IANA name for `tz`, or null if it can't be used as the process TZ.
+ *
+ * Intl alone is not enough: Node 22+ also accepts UTC offsets ("+08:00",
+ * "-0500"), which cron-parser honours correctly but which, written into
+ * process.env.TZ, are read as POSIX TZ strings with the sign inverted —
+ * "+08:00" makes local time UTC-8 while cron fires at UTC+8. So offsets are
+ * rejected outright. Case is canonicalised ("asia/shanghai" → "Asia/Shanghai")
+ * because Linux zoneinfo lookups are case-sensitive; aliases are kept as typed.
+ */
+export function normalizeTimezone(tz: unknown): string | null {
+  if (typeof tz !== 'string') return null;
+  const raw = tz.trim();
+  if (!raw || /^[+-]/.test(raw)) return null;
+  let resolved: string;
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
+    resolved = new Intl.DateTimeFormat('en-US', { timeZone: raw }).resolvedOptions().timeZone;
   } catch {
-    return false;
+    return null;
   }
+  if (/^[+-]/.test(resolved)) return null;
+  return resolved.toLowerCase() === raw.toLowerCase() ? resolved : raw;
+}
+
+export function isValidTimezone(tz: unknown): boolean {
+  return normalizeTimezone(tz) !== null;
 }
 
 export interface ResolvedTimezone {
@@ -33,7 +52,8 @@ export function resolveAppTimezone(env: NodeJS.ProcessEnv = process.env): Resolv
   for (const key of ['LUCKAGENT_TIMEZONE', 'SCHEDULE_TIMEZONE'] as const) {
     const raw = env[key]?.trim();
     if (!raw) continue;
-    if (isValidTimezone(raw)) return { timezone: raw, source: key };
+    const tz = normalizeTimezone(raw);
+    if (tz) return { timezone: tz, source: key };
     return { timezone: FALLBACK_TIMEZONE, source: 'default', invalid: `${key}=${raw}` };
   }
   return { timezone: FALLBACK_TIMEZONE, source: 'default' };

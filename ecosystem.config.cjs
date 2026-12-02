@@ -12,8 +12,34 @@ function readDotenv(file) {
   try { return require('dotenv').parse(require('fs').readFileSync(file)); } catch { return {}; }
 }
 const dotenvVals = readDotenv(path.join(__dirname, '.env'));
-const APP_TZ = process.env.LUCKAGENT_TIMEZONE || dotenvVals.LUCKAGENT_TIMEZONE
-  || process.env.SCHEDULE_TIMEZONE || dotenvVals.SCHEDULE_TIMEZONE || 'Asia/Shanghai';
+// 与 src/utils/timezone.ts 的 normalizeTimezone 同规则：只认 IANA 名。"+08:00" 这类偏移
+// Intl 认、但写进 TZ 会按 POSIX 反号解析成 UTC-8；"GMT+8" 同理。非法值回退 Asia/Shanghai，
+// 免得 bot 子进程（shell / python / date）继承一个反号的 TZ。
+function normalizeTimezone(tz) {
+  const raw = typeof tz === 'string' ? tz.trim() : '';
+  if (!raw || /^[+-]/.test(raw)) return null;
+  let resolved;
+  try {
+    resolved = new Intl.DateTimeFormat('en-US', { timeZone: raw }).resolvedOptions().timeZone;
+  } catch {
+    return null;
+  }
+  if (/^[+-]/.test(resolved)) return null;
+  return resolved.toLowerCase() === raw.toLowerCase() ? resolved : raw;
+}
+function resolveAppTz() {
+  const pick = (k) => (process.env[k] || dotenvVals[k] || '').trim();
+  for (const key of ['LUCKAGENT_TIMEZONE', 'SCHEDULE_TIMEZONE']) {
+    const raw = pick(key);
+    if (!raw) continue;
+    const tz = normalizeTimezone(raw);
+    if (tz) return tz;
+    console.warn(`[luckagent] invalid timezone ${key}=${raw}, falling back to Asia/Shanghai (use an IANA name, not GMT+8 / +08:00)`);
+    return 'Asia/Shanghai';
+  }
+  return 'Asia/Shanghai';
+}
+const APP_TZ = resolveAppTz();
 
 module.exports = {
   apps: [

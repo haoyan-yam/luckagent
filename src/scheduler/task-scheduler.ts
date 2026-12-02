@@ -5,6 +5,14 @@ import * as path from 'node:path';
 import type { Logger } from '../utils/logger.js';
 import type { BotRegistry } from '../api/bot-registry.js';
 import { isValidCron, nextCronOccurrence, getDefaultTimezone } from './cron-utils.js';
+import { normalizeTimezone } from '../utils/timezone.js';
+
+/** Canonical IANA zone or throw — cron-parser alone accepts names the rest of the app can't use (e.g. "UTC+8"). */
+function requireTimezone(tz: unknown): string {
+  const n = normalizeTimezone(tz);
+  if (!n) throw new Error(`Invalid timezone: ${String(tz)} (use an IANA name such as Asia/Shanghai, not GMT+8 / +08:00)`);
+  return n;
+}
 
 // --- One-time task types (unchanged) ---
 
@@ -188,7 +196,7 @@ export class TaskScheduler {
       throw new Error(`Invalid cron expression: ${input.cronExpr}`);
     }
 
-    const tz = input.timezone || getDefaultTimezone();
+    const tz = input.timezone ? requireTimezone(input.timezone) : getDefaultTimezone();
     const now = Date.now();
     const nextMs = nextCronOccurrence(input.cronExpr, tz);
 
@@ -218,13 +226,15 @@ export class TaskScheduler {
   }
 
   updateRecurring(id: string, input: RecurringUpdateInput): RecurringTask | null {
+    // Blank timezone = "leave as is" (same as omitting it), not "make it invalid".
+    const wantTz = input.timezone == null || input.timezone === '' ? undefined : input.timezone;
     // Validate the CANDIDATE cron/timezone BEFORE touching timers or state —
     // a bad timezone must fail the request, not strand the task timer-less.
     {
       const t0 = this.recurringTasks.get(id);
       if (t0) {
         const candCron = input.cronExpr ?? t0.cronExpr;
-        const candTz = input.timezone ?? t0.timezone;
+        const candTz = wantTz !== undefined ? requireTimezone(wantTz) : t0.timezone;
         nextCronOccurrence(candCron, candTz); // throws on invalid input
       }
     }
@@ -243,8 +253,8 @@ export class TaskScheduler {
       recurring.cronExpr = input.cronExpr;
       recomputeNext = true;
     }
-    if (input.timezone !== undefined) {
-      recurring.timezone = input.timezone;
+    if (wantTz !== undefined) {
+      recurring.timezone = requireTimezone(wantTz);
       recomputeNext = true;
     }
 
