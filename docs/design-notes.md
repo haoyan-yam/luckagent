@@ -57,10 +57,11 @@ M 指的是 `src/workspace/` 下的两级模板：bot 层 `CLAUDE.md`（专属�
 
 - **进程级而非逐处改代码**：不把每处 `getHours`/`setHours(0)` 改成显式带时区，而是启动时设 `process.env.TZ`（Node 支持运行时改）。一个配置源、现有 `localDay` 等逻辑零改动、子进程天然继承、`Asia/Shanghai` 无夏令时顺带消除 DST 问题；新代码后端直接用 `Date` 即可。
 - **不改系统时区**：`systemsetup -settimezone` 最省事，但会波及机器上其他服务，且部署时区与服务器所在地本就该解耦。
-- **配置**：`LUCKAGENT_TIMEZONE` > `SCHEDULE_TIMEZONE`（旧，兼容）> `Asia/Shanghai`。必须是 IANA 名——`GMT+8` 作为 POSIX TZ 正负号相反，`Etc/GMT-8` 才是东八区，极易写错；非法值告警并回退默认。入口：bridge 在 `src/config.ts` 加载完 env 后调用 `applyAppTimezone()`（`src/utils/timezone.ts`）；core 在 `packages/server/src/index.ts`；`ecosystem.config.cjs` 读 `.env` 给两个进程设 `TZ`；`bin/luckagent` 顶部导出 `TZ`；`luckagent doctor` 的 `app_timezone` 检查同时显示 app 时区与本机时区。
+- **配置**：`LUCKAGENT_TIMEZONE` > `SCHEDULE_TIMEZONE`（旧，兼容）> `Asia/Shanghai`。必须是 IANA 名——`GMT+8` 作为 POSIX TZ 正负号相反，`Etc/GMT-8` 才是东八区，极易写错；非法值告警并回退默认。`+08:00` 这类偏移格外隐蔽：Node 22+ 的 Intl 认它、cron-parser 也按 UTC+8 正确算，但写进 `TZ` 后同样反号成 UTC-8——cron 准时、其余全错，所以校验（`normalizeTimezone`）不能只靠 Intl，要显式拒绝 ±偏移，并把大小写规范成 zoneinfo 的写法（Linux 区分大小写）。pm2 配置、CLI、定时任务 API 用同一条规则。入口：bridge 在 `src/config.ts` 加载完 env 后调用 `applyAppTimezone()`（`src/utils/timezone.ts`）；core 在 `packages/server/src/index.ts`；`ecosystem.config.cjs` 读 `.env` 给两个进程设 `TZ`；`bin/luckagent` 顶部导出 `TZ`；`luckagent doctor` 的 `app_timezone` 检查同时显示 app 时区与本机时区。
 - **前端不跟浏览器**：后端拼好的文字与「哪一天」按服务器时区算，前端若按浏览器时区换算，美国的人打开管理台会在同一页看到两套时区。所以管理台启动先取 `GET /admin/api/meta` 的时区再渲染页面（取不到按默认），所有显示走 `packages/admin-ui/src/lib/time.ts`（唯一允许直接 import `dayjs` 的文件，`tests/timezone.test.ts` 守卫），页头注明「时间均按 … 显示」。服务端算好的日期 key（`YYYY-MM-DD`）用 `fmtDayKey`，不要再做时区换算，否则会偏一天。
 - **测试**：`vitest.config.ts` 固定 `TZ=Asia/Shanghai`，测试结果不随跑测试的机器变化。
-- **上线代价**：pm2 日志前缀时间由 pm2 守护进程生成，已运行的守护进程不会变，需 `pm2 kill` 后重新启动（会中断所有 bot 会话，择机）；切换当天预算「今天」的边界移动一次，当天计数可能拆分或合并一次。
+- **pm2 守护进程**：fork 模式下日志行首时间由 pm2 守护进程（God）按它自己的时区生成，守护进程的 TZ 取自拉起它的那个进程——launchd 开机自启或普通终端里一句 `pm2 ls` 都会让它落在本机时区，之后一直不变。macOS 读不到别的进程的环境，所以从 `pm2.log` 启动块的 `Time : … GMT+0800` 取守护进程的偏移，并用进程启动时间确认是当前这个守护进程（对不上就当未知，不动手）。`luckagent start` / `restart --all` / `update` 发现不一致就 `pm2 save` → `kill` → `resurrect`（守护进程里一个进程都没有时只 kill，否则空列表会覆盖开机要用的 `dump.pm2`）；同时把 `TZ` 写进 pm2 的 launchd plist，开机即正确。`luckagent doctor` 的 `pm2_daemon_timezone` 检查报这一项。
+- **上线代价**：切换当天预算「今天」的边界移动一次，当天计数可能拆分或合并一次；守护进程时区不对的机器，下一次 `restart --all` / `update` 会顺带重启一次 pm2 守护进程（中断所有 bot 会话）。
 
 ## 适用范围与开关
 
