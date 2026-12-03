@@ -143,7 +143,8 @@ luckagent teams agents spawn <team> <name> [--role r] [--engine claude|deepseek]
 luckagent teams agents stop|delete <team> <name>
 
 # 任务与消息
-luckagent teams dispatch <team> <agent> <标题> [--description 文本] [--message 文本]  # 建任务+指派+发唤醒消息，一步到位
+luckagent teams dispatch <team> <agent> <标题> [--description 文本|-] [--message 文本] [--id]  # 建任务+指派+发唤醒消息，一步到位
+luckagent teams wait <team> <taskId>... [--timeout 秒] [--interval 秒] [--max-chars n]  # 等任务落定，只打印状态和精简报告
 luckagent teams tasks list|create|get|update|claim|done|block|reopen <team> …
 luckagent teams send <team> <to> <消息> [--from name] [--summary 摘要]
 luckagent teams inbox <team> <name> [--unread] [--read]
@@ -154,6 +155,11 @@ luckagent teams runs list|create|update|output|stop <team> …
 ```
 
 `--summary` / `--plain` 让 `status`、`next`、`inbox`、`tasks list`、`runs list`、`dispatch`、`watch` 输出简洁文本；不加输出 JSON 便于脚本处理。
+
+- `--description -`：从标准输入读任务说明（`dispatch`、`tasks create` 都支持），多行说明用 heredoc 传，不用转义。
+- `dispatch --id`：只打印任务号，方便 `a=$(luckagent teams dispatch … --id)` 接着 `wait`。
+- `wait`：每 10 秒查一次，直到所有任务落定（completed / deleted，或被 `tasks block` 标成 `Blocked:`）；失败的 run 会被调度器重排，不算落定。报告超过 `--max-chars`（默认 4000）会截断并提示看全文的命令。退出码：0 全部完成，1 有被阻塞或删除的，2 超时（默认 1800 秒）。
+- 指挥模式（`bots.json` 的 `leadTeam`）的 bot 就是按「`dispatch --id` 加 `wait` 写成一条命令」来派活的，见 [design-notes](design-notes.md) 的 X。
 
 ### `luckagent peers …`（别名 `p`）
 

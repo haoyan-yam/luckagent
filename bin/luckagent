@@ -1195,6 +1195,17 @@ print(json.dumps(body))
       esac
       ;;
     teams|team)
+      # "--description -" reads the description from stdin. The python block
+      # below is itself fed through stdin (heredoc), so read it here first.
+      local _teams_prev="" _teams_arg="" _teams_stdin=""
+      for _teams_arg in "$@"; do
+        if [[ "$_teams_prev" == "--description" && "$_teams_arg" == "-" ]]; then
+          _teams_stdin="$(cat)"
+          break
+        fi
+        _teams_prev="$_teams_arg"
+      done
+      LUCKAGENT_TEAMS_STDIN_DESC="$_teams_stdin" \
       python3 - "$LUCKAGENT_URL" "${_api_secret:-changeme}" "$@" <<'PY'
 import json
 import sys
@@ -1215,7 +1226,8 @@ def usage():
   luckagent teams status <team> [--summary|--plain]
   luckagent teams bind <team> <chatId> [--display]
   luckagent teams start|stop <team>
-  luckagent teams dispatch <team> <agent> <subject> [--description text] [--message text] [--from name] [--plain]
+  luckagent teams dispatch <team> <agent> <subject> [--description text|-] [--message text] [--from name] [--plain|--id]
+  luckagent teams wait <team> <taskId>... [--timeout sec] [--interval sec] [--max-chars n]
   luckagent teams next <team> <agent> [--read] [--summary|--plain]
   luckagent teams watch <team> [--interval sec] [--count n] [--summary|--plain]
   luckagent teams agents list <team>
@@ -1225,7 +1237,7 @@ def usage():
   luckagent teams send <team> <to> <message> [--from name] [--summary text]
   luckagent teams inbox <team> <name> [--unread] [--read] [--summary|--plain]
   luckagent teams tasks list <team> [--summary|--plain]
-  luckagent teams tasks create <team> <subject> [--description text] [--owner name] [--blocked-by id,id]
+  luckagent teams tasks create <team> <subject> [--description text|-] [--owner name] [--blocked-by id,id]
   luckagent teams tasks get <team> <id>
   luckagent teams tasks update <team> <id> [--subject s] [--description d] [--status s] [--owner name|none] [--blocked-by id,id] [--result text]
   luckagent teams tasks claim <team> <id> [owner|--owner name]
@@ -1250,7 +1262,7 @@ def parse(args):
                 k, v = key.split("=", 1)
                 flags[k] = v
                 i += 1
-            elif i + 1 < len(args) and not args[i + 1].startswith("-"):
+            elif i + 1 < len(args) and (not args[i + 1].startswith("-") or args[i + 1] == "-"):
                 flags[key] = args[i + 1]
                 i += 2
             else:
@@ -1314,6 +1326,13 @@ def parse_number_list(value):
         if num > 0:
             nums.append(num)
     return nums or None
+
+def description_flag(flags):
+    value = flags.get("description")
+    if value == "-":
+        import os
+        return os.environ.get("LUCKAGENT_TEAMS_STDIN_DESC") or None
+    return value if isinstance(value, str) else None
 
 def default_agent_name():
     import os
@@ -1458,7 +1477,7 @@ elif cmd == "dispatch":
     if len(pos) < 3: raise SystemExit("Usage: luckagent teams dispatch <team> <agent> <subject>")
     team, agent = pos[0], pos[1]
     subject = " ".join(pos[2:])
-    description = flags.get("description")
+    description = description_flag(flags)
     task = req_data("POST", f"/api/agent-teams/{enc(team)}/tasks", {
         "subject": subject,
         "description": description,
@@ -1480,7 +1499,48 @@ elif cmd == "dispatch":
         "summary": (flags.get("summary") if isinstance(flags.get("summary"), str) else None) or f"Task #{task.get('id')}: {subject}",
         "body": body,
     })
-    emit(format_dispatch(task, message) if wants_summary(flags) else {"task": task, "message": message})
+    if bool_flag(flags, "id"):
+        emit(str(task.get("id")))
+    else:
+        emit(format_dispatch(task, message) if wants_summary(flags) else {"task": task, "message": message})
+elif cmd == "wait":
+    # Block until every task is settled, then print only status + report.
+    # Settled: completed / deleted, or blocked (pending with a "Blocked:" result).
+    # A failed run leaves the task pending for the supervisor to retry, so it is
+    # not settled. Exit: 0 all completed, 1 any blocked/deleted, 2 timeout.
+    pos, flags = parse(rest)
+    if len(pos) < 2: raise SystemExit("Usage: luckagent teams wait <team> <taskId>... [--timeout sec] [--interval sec] [--max-chars n]")
+    team, ids = pos[0], pos[1:]
+    timeout = max(1.0, float(flags.get("timeout") or 1800))
+    interval = max(1.0, float(flags.get("interval") or 10))
+    max_chars = max(100, int(flags.get("max-chars") or 4000))
+
+    def settled(t):
+        if t.get("status") in ("completed", "deleted"):
+            return True
+        return t.get("status") == "pending" and str(t.get("result") or "").startswith("Blocked:")
+
+    started = time.time()
+    while True:
+        tasks = [req_data("GET", f"/api/agent-teams/{enc(team)}/tasks/{enc(i)}") for i in ids]
+        tasks = [t if isinstance(t, dict) else {"id": i, "status": "unknown", "result": str(t)} for i, t in zip(ids, tasks)]
+        timed_out = time.time() - started >= timeout
+        if all(settled(t) for t in tasks) or timed_out:
+            break
+        time.sleep(min(interval, max(0.0, timeout - (time.time() - started))))
+    lines = [f"waited {int(time.time() - started)}s" + (" (timeout)" if timed_out else "")]
+    for t in tasks:
+        status = t.get("status")
+        if status == "pending" and str(t.get("result") or "").startswith("Blocked:"):
+            status = "blocked"
+        result = str(t.get("result") or "").strip()
+        more = f"\n...[truncated, {len(result)} chars total: luckagent teams tasks get {team} {t.get('id')}]" if len(result) > max_chars else ""
+        lines.append(f"\n=== #{t.get('id')} {status} @{t.get('owner') or '-'} {t.get('subject') or ''}\n{result[:max_chars]}{more}")
+    emit("\n".join(lines))
+    if timed_out:
+        raise SystemExit(2)
+    if any(t.get("status") != "completed" for t in tasks):
+        raise SystemExit(1)
 elif cmd == "next":
     pos, flags = parse(rest)
     if len(pos) < 2: raise SystemExit("Usage: luckagent teams next <team> <agent>")
@@ -1561,7 +1621,7 @@ elif cmd == "tasks":
         pos, flags = parse(args)
         if len(pos) < 2: raise SystemExit("Usage: luckagent teams tasks create <team> <subject>")
         req("POST", f"/api/agent-teams/{enc(pos[0])}/tasks", {
-            "subject": " ".join(pos[1:]), "description": flags.get("description"), "owner": flags.get("owner"),
+            "subject": " ".join(pos[1:]), "description": description_flag(flags), "owner": flags.get("owner"),
             "blockedBy": parse_number_list(flags.get("blocked-by"))
         })
     elif sub == "get":

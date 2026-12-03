@@ -24,7 +24,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
         i++;
       } else {
         const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('-')) {
+        // A lone "-" is a value (conventionally "read from stdin"), not a flag.
+        if (next !== undefined && (!next.startsWith('-') || next === '-')) {
           flags[a.slice(2)] = next;
           i += 2;
         } else {

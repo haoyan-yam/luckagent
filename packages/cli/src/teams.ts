@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { parseArgs, print } from '@luckagent/cli-core';
 
 interface BridgeConfig {
@@ -88,7 +89,8 @@ Subcommands:
   bind <team> <chatId> [--display]
   start <team>
   stop <team>
-  dispatch <team> <agent> <subject> [--description <text>] [--message <text>] [--from <name>] [--summary|--plain]
+  dispatch <team> <agent> <subject> [--description <text>|-] [--message <text>] [--from <name>] [--summary|--plain|--id]
+  wait <team> <taskId>... [--timeout <sec>] [--interval <sec>] [--max-chars <n>]
   next <team> <agent> [--read] [--summary|--plain]
   watch <team> [--interval <sec>] [--count <n>] [--summary|--plain]
 
@@ -101,7 +103,7 @@ Subcommands:
   inbox <team> <name> [--unread] [--read] [--summary|--plain]
 
   tasks list <team> [--summary|--plain]
-  tasks create <team> <subject> [--description <text>] [--owner <name>]
+  tasks create <team> <subject> [--description <text>|-] [--owner <name>]
   tasks get <team> <id>
   tasks update <team> <id> [--status pending|in_progress|completed|deleted] [--owner <name>] [--result <text>]
   tasks claim <team> <id> [owner|--owner <name>]
@@ -182,6 +184,10 @@ export async function run(argv: string[]): Promise<void> {
     await runDispatch(cfg, rest);
     return;
   }
+  if (cmd === 'wait') {
+    await runWait(cfg, rest);
+    return;
+  }
   if (cmd === 'next') {
     await runNext(cfg, rest);
     return;
@@ -219,6 +225,14 @@ function unique(values: string[]): string[] {
 
 function stringFlag(flags: Record<string, string | true>, name: string): string | undefined {
   return typeof flags[name] === 'string' ? flags[name] : undefined;
+}
+
+/** `--description -` reads the description from stdin (multi-line, no escaping). */
+function descriptionFlag(flags: Record<string, string | true>): string | undefined {
+  const value = stringFlag(flags, 'description');
+  if (value !== '-') return value;
+  const text = readFileSync(0, 'utf8');
+  return text.trim() ? text.replace(/\n$/, '') : undefined;
 }
 
 function boolFlag(flags: Record<string, string | true>, name: string): boolean {
@@ -405,7 +419,7 @@ async function runDispatch(cfg: BridgeConfig, argv: string[]): Promise<void> {
   const subject = subjectParts.join(' ');
   if (!team || !to || !subject) throw new Error('luckagent teams dispatch: <team> <agent> <subject> required');
 
-  const description = stringFlag(flags, 'description');
+  const description = descriptionFlag(flags);
   const task = await bridgeRequest<TeamTask>(cfg, 'POST', `/api/agent-teams/${encodeURIComponent(team)}/tasks`, {
     subject,
     description,
@@ -424,8 +438,55 @@ async function runDispatch(cfg: BridgeConfig, argv: string[]): Promise<void> {
     summary: stringFlag(flags, 'summary') ?? `Task #${task.id}: ${subject}`,
     body,
   });
+  if (boolFlag(flags, 'id')) {
+    print(String(task.id));
+    return;
+  }
   const result = { task, message };
   print(wantsSummary(flags) ? formatDispatch(result) : result);
+}
+
+/**
+ * Block until every task is settled, then print only status + report.
+ * Settled: completed / deleted, or blocked (pending with a "Blocked:" result).
+ * A failed run leaves the task pending for the supervisor to retry, so it is
+ * not settled. Exit code: 0 all completed, 1 any blocked/deleted, 2 timeout.
+ * Mirrors `bin/luckagent teams wait`.
+ */
+async function runWait(cfg: BridgeConfig, argv: string[]): Promise<void> {
+  const { positional, flags } = parseArgs(argv);
+  const [team, ...ids] = positional;
+  if (!team || ids.length === 0) {
+    throw new Error('Usage: luckagent teams wait <team> <taskId>... [--timeout sec] [--interval sec] [--max-chars n]');
+  }
+  const timeoutMs = Math.max(1, Number(stringFlag(flags, 'timeout') ?? 1800)) * 1000;
+  const intervalMs = Math.max(1, Number(stringFlag(flags, 'interval') ?? 10)) * 1000;
+  const maxChars = Math.max(100, Number(stringFlag(flags, 'max-chars') ?? 4000));
+  const isBlocked = (t: TeamTask) => t.status === 'pending' && String(t.result ?? '').startsWith('Blocked:');
+  const settled = (t: TeamTask) => t.status === 'completed' || t.status === 'deleted' || isBlocked(t);
+
+  const started = Date.now();
+  let tasks: TeamTask[] = [];
+  let timedOut = false;
+  for (;;) {
+    tasks = await Promise.all(ids.map((id) =>
+      bridgeRequest<TeamTask>(cfg, 'GET', `/api/agent-teams/${encodeURIComponent(team)}/tasks/${encodeURIComponent(id)}`)));
+    timedOut = Date.now() - started >= timeoutMs;
+    if (tasks.every(settled) || timedOut) break;
+    await new Promise((r) => setTimeout(r, Math.min(intervalMs, Math.max(0, timeoutMs - (Date.now() - started)))));
+  }
+  const lines = [`waited ${Math.floor((Date.now() - started) / 1000)}s${timedOut ? ' (timeout)' : ''}`];
+  for (const t of tasks) {
+    const status = isBlocked(t) ? 'blocked' : t.status;
+    const result = String(t.result ?? '').trim();
+    const more = result.length > maxChars
+      ? `\n...[truncated, ${result.length} chars total: luckagent teams tasks get ${team} ${t.id}]`
+      : '';
+    lines.push(`\n=== #${t.id} ${status} @${t.owner || '-'} ${t.subject || ''}\n${result.slice(0, maxChars)}${more}`);
+  }
+  print(lines.join('\n'));
+  if (timedOut) process.exitCode = 2;
+  else if (tasks.some((t) => t.status !== 'completed')) process.exitCode = 1;
 }
 
 async function runNext(cfg: BridgeConfig, argv: string[]): Promise<void> {
@@ -487,7 +548,7 @@ async function runTasks(cfg: BridgeConfig, argv: string[]): Promise<void> {
     if (!team || !subject) throw new Error('luckagent teams tasks create: <team> <subject> required');
     print(await bridgeRequest(cfg, 'POST', `/api/agent-teams/${encodeURIComponent(team)}/tasks`, {
       subject,
-      description: stringFlag(flags, 'description'),
+      description: descriptionFlag(flags),
       owner: stringFlag(flags, 'owner'),
       blockedBy: parseNumberList(stringFlag(flags, 'blocked-by')),
     }));

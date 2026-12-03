@@ -218,3 +218,79 @@ describe('luckagent teams CLI ergonomics', () => {
     });
   });
 });
+
+describe('luckagent teams dispatch --id / --description - / wait', () => {
+  it('dispatch --id prints only the task id', async () => {
+    const fetchMock = vi.fn(async (url: string) => url.endsWith('/tasks')
+      ? jsonResponse({ id: 7, subject: 'Fix', owner: 'worker', status: 'pending' })
+      : jsonResponse({ id: 1, toName: 'worker' })) as unknown as typeof fetch;
+    vi.stubGlobal('fetch', fetchMock);
+    const out: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((c: any) => { out.push(String(c)); return true; });
+    const mod = await importFresh();
+    await mod.run(['dispatch', 'demo', 'worker', 'Fix', '--description', 'short', '--id']);
+    expect(out.join('')).toBe('7\n');
+  });
+
+  it('--description - reads stdin and does not leak "-" into the subject', async () => {
+    vi.doMock('node:fs', async (orig) => {
+      const actual = await orig<typeof import('node:fs')>();
+      return { ...actual, readFileSync: ((fd: any, enc: any) => fd === 0 ? '目标：改文档\n验收：npx vitest run\n' : actual.readFileSync(fd, enc)) as typeof actual.readFileSync };
+    });
+    const fetchMock = vi.fn(async (url: string) => url.endsWith('/tasks')
+      ? jsonResponse({ id: 3, subject: 'Task', owner: 'worker', status: 'pending' })
+      : jsonResponse({ id: 1, toName: 'worker' })) as unknown as typeof fetch;
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const mod = await importFresh();
+    await mod.run(['dispatch', 'demo', 'worker', 'Task', '--description', '-', '--id']);
+    const body = JSON.parse(String(calls(fetchMock)[0][1].body));
+    expect(body).toMatchObject({ subject: 'Task', description: '目标：改文档\n验收：npx vitest run' });
+    vi.doUnmock('node:fs');
+  });
+
+  it('wait polls until completed, prints compact (truncated) reports, exit code 0', async () => {
+    let gets = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/tasks/1')) {
+        gets += 1;
+        return jsonResponse(gets < 2
+          ? { id: 1, subject: 'A', owner: 'worker', status: 'in_progress' }
+          : { id: 1, subject: 'A', owner: 'worker', status: 'completed', result: 'x'.repeat(150) });
+      }
+      return jsonResponse({ id: 2, subject: 'B', owner: 'checker', status: 'completed', result: 'B done' });
+    }) as unknown as typeof fetch;
+    vi.stubGlobal('fetch', fetchMock);
+    const out: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((c: any) => { out.push(String(c)); return true; });
+    process.exitCode = undefined;
+    const mod = await importFresh();
+    await mod.run(['wait', 'demo', '1', '2', '--interval', '1', '--max-chars', '100']);
+    const text = out.join('');
+    expect(text).toMatch(/^waited \ds\n/);
+    expect(text).toContain('=== #1 completed @worker A\n' + 'x'.repeat(100) + '\n...[truncated, 150 chars total: luckagent teams tasks get demo 1]');
+    expect(text).toContain('=== #2 completed @checker B\nB done');
+    expect(gets).toBe(2);
+    expect(process.exitCode).toBeUndefined();
+  }, 10_000);
+
+  it('wait: blocked → exit 1; failed-and-requeued keeps waiting until timeout → exit 2', async () => {
+    const out: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((c: any) => { out.push(String(c)); return true; });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ id: 1, subject: 'A', owner: 'worker', status: 'pending', result: 'Blocked: need creds' })) as unknown as typeof fetch);
+    process.exitCode = undefined;
+    let mod = await importFresh();
+    await mod.run(['wait', 'demo', '1']);
+    expect(out.join('')).toContain('=== #1 blocked @worker A\nBlocked: need creds');
+    expect(process.exitCode).toBe(1);
+
+    out.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ id: 1, subject: 'A', owner: 'worker', status: 'pending', result: 'Run r1 failed: boom' })) as unknown as typeof fetch);
+    process.exitCode = undefined;
+    mod = await importFresh();
+    await mod.run(['wait', 'demo', '1', '--timeout', '1', '--interval', '1']);
+    expect(out.join('')).toMatch(/^waited \ds \(timeout\)/);
+    expect(process.exitCode).toBe(2);
+    process.exitCode = undefined;
+  }, 10_000);
+});
