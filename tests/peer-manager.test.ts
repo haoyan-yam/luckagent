@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { PeerManager, pickPrivateIPv4 } from '../src/api/peer-manager.js';
+import { PeerManager, pickPrivateIPv4, resolvePeerPollIntervalMs } from '../src/api/peer-manager.js';
 import type * as os from 'node:os';
 
 type IfaceDict = NodeJS.Dict<os.NetworkInterfaceInfo[]>;
@@ -910,5 +910,30 @@ describe('pickPrivateIPv4', () => {
       };
       expect(pickPrivateIPv4(ifaces, '')).toBe('172.20.0.5');
     });
+  });
+});
+
+describe('resolvePeerPollIntervalMs', () => {
+  it('defaults to 30s when unset or blank', () => {
+    expect(resolvePeerPollIntervalMs(undefined)).toBe(30_000);
+    expect(resolvePeerPollIntervalMs('')).toBe(30_000);
+    expect(resolvePeerPollIntervalMs('  ')).toBe(30_000);
+  });
+
+  it('falls back to the default for non-numeric, zero or negative values', () => {
+    for (const raw of ['abc', '30s', 'NaN', 'Infinity', '0', '-5000']) {
+      expect(resolvePeerPollIntervalMs(raw)).toBe(30_000);
+    }
+  });
+
+  it('clamps tiny positive values to 1s and floors fractions', () => {
+    expect(resolvePeerPollIntervalMs('1')).toBe(1_000);
+    expect(resolvePeerPollIntervalMs('999')).toBe(1_000);
+    expect(resolvePeerPollIntervalMs('5000.7')).toBe(5_000);
+  });
+
+  it('keeps valid values', () => {
+    expect(resolvePeerPollIntervalMs('60000')).toBe(60_000);
+    expect(resolvePeerPollIntervalMs(' 15000 ')).toBe(15_000);
   });
 });

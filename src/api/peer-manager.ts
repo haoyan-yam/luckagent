@@ -78,6 +78,19 @@ interface PeerState {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 30_000;
+const MIN_POLL_INTERVAL_MS = 1_000;
+
+/**
+ * Peer poll interval from LUCKAGENT_PEER_POLL_INTERVAL_MS. Unset, non-numeric,
+ * zero or negative values fall back to the default; tiny positive values are
+ * clamped to 1s. (A NaN/0 interval made setInterval fire every ~1ms.)
+ */
+export function resolvePeerPollIntervalMs(raw: string | undefined): number {
+  if (!raw || !raw.trim()) return DEFAULT_POLL_INTERVAL_MS;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_POLL_INTERVAL_MS;
+  return Math.max(MIN_POLL_INTERVAL_MS, Math.floor(parsed));
+}
 const FETCH_TIMEOUT_MS = 5_000;
 const TASK_FORWARD_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -352,9 +365,11 @@ export class PeerManager {
       }
     }
 
-    const interval = process.env.LUCKAGENT_PEER_POLL_INTERVAL_MS
-      ? parseInt(process.env.LUCKAGENT_PEER_POLL_INTERVAL_MS, 10)
-      : DEFAULT_POLL_INTERVAL_MS;
+    const rawInterval = process.env.LUCKAGENT_PEER_POLL_INTERVAL_MS;
+    const interval = resolvePeerPollIntervalMs(rawInterval);
+    if (rawInterval?.trim() && String(interval) !== rawInterval.trim()) {
+      this.logger.warn({ value: rawInterval, usingMs: interval }, 'LUCKAGENT_PEER_POLL_INTERVAL_MS invalid or below 1s; adjusted');
+    }
 
     const hasWorkToPoll = this.peers.size > 0 || this.agentBusUrl !== undefined;
     if (hasWorkToPoll) {
