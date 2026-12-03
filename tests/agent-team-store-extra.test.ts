@@ -188,8 +188,8 @@ describe('AgentTeamStore.upsertAgent', () => {
   it('creates new agent if not found', () => {
     const store = makeStore();
     store.createTeam('team7');
-    store.upsertAgent('team7', { name: 'new-agent', engine: 'kimi', role: 'coder' });
-    expect(store.getAgent('team7', 'new-agent')).toMatchObject({ name: 'new-agent', engine: 'kimi', role: 'coder' });
+    store.upsertAgent('team7', { name: 'new-agent', engine: 'deepseek', role: 'coder' });
+    expect(store.getAgent('team7', 'new-agent')).toMatchObject({ name: 'new-agent', engine: 'deepseek', role: 'coder' });
     store.close();
   });
 });

@@ -215,9 +215,9 @@ luckagent inbox clear   [--chat <id>] [--all-chats]
 
 ## `luckagent teams` — local Agent Teams
 
-Agent Teams live in the local bridge (`/api/agent-teams/*`) and are optimized
-for Codex-first delegation. New CLI-spawned teammates default to `codex`; pass
-`--engine claude|kimi` only for explicit exceptions.
+Agent Teams live in the local bridge (`/api/agent-teams/*`). New CLI-spawned
+teammates default to `claude`; pass `--engine deepseek` only for explicit
+exceptions.
 
 Lead path:
 

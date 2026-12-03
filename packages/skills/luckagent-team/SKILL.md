@@ -7,7 +7,7 @@ description: "Use when coordinating or working inside a Luckagent Agent Team via
 
 Luckagent Agent Teams mirror the compact Claude Agent Teams workflow, but the
 coordination model is Luckagent-native and engine-neutral. Teammates may be
-declared as Claude, Codex, Kimi, or future engines, but execution still goes
+declared as Claude or DeepSeek, but execution still goes
 through the current bridge/session-engine path. Do not assume every engine can
 handle every workflow until runtime capability validation or per-engine
 adapters are added.
@@ -23,7 +23,7 @@ teammates unless you send it through the team mailbox.
 
 ```bash
 luckagent teams create <team> --description "..."
-luckagent teams agents spawn <team> <name> --role <role> --prompt "..."  # engine defaults to codex
+luckagent teams agents spawn <team> <name> --role <role> [--engine claude|deepseek] --prompt "..."  # engine defaults to claude
 luckagent teams dispatch <team> <name> "<subject>" --description "..." --plain
 luckagent teams next <team> <name> --summary
 luckagent teams runs list <team>
@@ -33,7 +33,8 @@ luckagent teams status <team> --summary
 Lead rules:
 - Keep the team task list current.
 - Prefer `luckagent teams dispatch` over separate `tasks create` + `tasks update --owner` + `send`; it creates the task, assigns the owner, and wakes the teammate in one command.
-- Use `agents spawn` without `--engine` for Codex teammates. Pass `--engine claude|kimi` only when a teammate specifically needs another engine.
+- `agents spawn` without `--engine` creates a Claude teammate. Pass `--engine deepseek` for a DeepSeek teammate (good for well-specified, mechanical work the lead will review).
+- Only `claude` and `deepseek` are accepted. Any other value (e.g. `codex`, `kimi`, `minimax`) is silently dropped by the API, and the teammate then runs on the bot's own engine — check `agents list` shows `/deepseek` after spawning.
 - Use `next` to inspect a teammate's unread messages and open assigned tasks before deciding whether to send more work.
 - Integrate completed work before reporting to the user.
 - Stop or delete the team when the work is done.
@@ -104,7 +105,7 @@ Supervisor behavior:
 - Default max parallelism per agent is `4`.
 - Override with `LUCKAGENT_AGENT_TEAM_MAX_PARALLEL_PER_AGENT=<n>`.
 - Parallel runs use isolated run-scoped chats like
-  `team:<team>:<agent>:<runId>` so one Codex session does not bleed into
+  `team:<team>:<agent>:<runId>` so one teammate session does not bleed into
   another. Single non-parallel runs keep the stable `team:<team>:<agent>` chat.
 - The agent remains `working` until all its running tasks finish.
 
@@ -157,8 +158,8 @@ Operational knobs:
   agent. Default: `4`.
 - The supervisor sets the configured session engine for the teammate chat, but
   currently does not validate engine capabilities before dispatch.
-- New CLI-spawned teammates default to `codex`; resident teams should still set
-  `engine: "codex"` explicitly for reproducibility.
+- New CLI-spawned teammates default to `claude`; resident teams should still set
+  `engine` (`"claude"` or `"deepseek"`) explicitly for reproducibility.
 
 ## Card Display
 
@@ -185,8 +186,8 @@ reconciles these teams at startup and hot-reloads them unless
       "chatIds": ["team:luckagent-dev:cli-engineer", "team:luckagent-dev:runtime-engineer"],
       "displayChatIds": ["oc_feishu_chat_id"],
       "agents": [
-        { "name": "cli-engineer", "role": "implementation", "engine": "codex", "prompt": "Own teams CLI, command UX, tests, and docs." },
-        { "name": "runtime-engineer", "role": "runtime", "engine": "codex", "prompt": "Own bridge runtime, store, supervisor, and cards." }
+        { "name": "cli-engineer", "role": "implementation", "engine": "claude", "prompt": "Own teams CLI, command UX, tests, and docs." },
+        { "name": "runtime-engineer", "role": "runtime", "engine": "deepseek", "prompt": "Own bridge runtime, store, supervisor, and cards." }
       ],
       "tasks": [
         { "id": 8, "subject": "Document Agent Teams workflow", "owner": "cli-engineer", "status": "pending" }

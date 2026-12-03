@@ -1,16 +1,17 @@
 # `luckagent-team` — Luckagent Agent Team skill bundle
 
 This directory ships the canonical Agent Team skill for `luckagent teams`.
-It is optimized for Codex-first delegation, teammate task claiming, concise
-handoffs, run inspection, and lead reporting.
+It is optimized for lead-to-teammate delegation (teammates run on `claude` or
+`deepseek`), teammate task claiming, concise handoffs, run inspection, and lead
+reporting.
 
 ## Install
 
 ```bash
-luckagent skills install luckagent-team --to ~/.codex/skills/luckagent-team
+luckagent skills install luckagent-team --to ~/.claude/skills/luckagent-team
 ```
 
-For Claude Code, install to `~/.claude/skills/luckagent-team` instead.
+For Codex CLI, install to `~/.codex/skills/luckagent-team` instead.
 
 ## Source of truth
 

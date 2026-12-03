@@ -31,8 +31,8 @@ function calls(fetchMock: typeof fetch): [string, RequestInit][] {
 }
 
 describe('luckagent teams CLI ergonomics', () => {
-  it('agents spawn defaults new teammates to Codex', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ name: 'worker', engine: 'codex' })) as unknown as typeof fetch;
+  it('agents spawn defaults new teammates to Claude', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ name: 'worker', engine: 'claude' })) as unknown as typeof fetch;
     vi.stubGlobal('fetch', fetchMock);
     vi.spyOn(process.stdout, 'write').mockReturnValue(true);
 
@@ -46,7 +46,7 @@ describe('luckagent teams CLI ergonomics', () => {
     expect(JSON.parse(String(init.body))).toMatchObject({
       name: 'worker',
       role: 'runtime',
-      engine: 'codex',
+      engine: 'claude',
     });
   });
 
@@ -143,7 +143,7 @@ describe('luckagent teams CLI ergonomics', () => {
       if (url === 'http://localhost:9100/api/agent-teams/demo') {
         return jsonResponse({
           team: { name: 'demo', status: 'active', description: 'Demo team' },
-          agents: [{ name: 'worker', status: 'idle', engine: 'codex' }],
+          agents: [{ name: 'worker', status: 'idle', engine: 'claude' }],
           tasks: [{ id: 1, owner: 'worker', status: 'pending', subject: 'Ship CLI' }],
           unreadMessages: 2,
           runs: [{ id: 'run-1', agentName: 'worker', status: 'completed', output: 'done' }],
