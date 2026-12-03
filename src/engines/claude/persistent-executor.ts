@@ -439,6 +439,7 @@ export class PersistentClaudeExecutor extends EventEmitter {
       appendSections.push(
         `## Luckagent API\nYou are running as bot "${ctx.botName}" in chat "${ctx.chatId}".\nUse the /luckagent skill for full API documentation (agent bus, scheduling, bot management).`,
       );
+      if (ctx.leadModePrompt) appendSections.push(ctx.leadModePrompt);
       if (ctx.groupMembers && ctx.groupMembers.length > 0) {
         const others = ctx.groupMembers.filter((m) => m !== ctx.botName);
         if (ctx.groupId) {

@@ -54,6 +54,7 @@ import { sendCompletionNotice } from './notification-policy.js';
 import { SlashPickerController } from './slash-picker-controller.js';
 import { extractSpontaneousSnippet, formatSpontaneousCardBody } from './spontaneous-activity.js';
 import type { AgentTeamStore } from '../agent-teams/team-store.js';
+import { buildLeadModePrompt, isTeamMemberChat, leadRolloverThreshold, type LeadRosterMember } from '../agent-teams/lead-mode.js';
 import { buildAgentTeamCardSnapshot } from '../agent-teams/card-snapshot.js';
 
 export { isContextOverflowError, isStaleSessionError } from './error-classifiers.js';
@@ -521,6 +522,24 @@ export class MessageBridge {
   /** Inject Luckagent Agent Teams store so cards can show team and run state. */
   setAgentTeamStore(store: AgentTeamStore): void {
     this.agentTeamStore = store;
+  }
+
+  /**
+   * [design-note X] Lead-mode system-prompt section for this chat, or undefined
+   * when the bot has no `leadTeam` or the chat is a team member's own run.
+   */
+  private leadModePromptFor(chatId: string): string | undefined {
+    const lead = this.config.leadTeam;
+    if (!lead || isTeamMemberChat(chatId)) return undefined;
+    let members: LeadRosterMember[] | undefined;
+    try {
+      members = this.agentTeamStore?.listAgents(lead.team).map((a) => ({
+        name: a.name, engine: a.engine, role: a.role, status: a.status,
+      }));
+    } catch (err) {
+      this.logger.warn({ err, team: lead.team }, 'Lead mode: failed to read team roster');
+    }
+    return buildLeadModePrompt(lead.team, members);
   }
 
   /** Surface an Agent Teams between-turn activity card in a user-facing chat. */
@@ -2382,7 +2401,7 @@ export class MessageBridge {
       return;
     }
 
-    const apiContext = { botName: this.config.name, chatId };
+    const apiContext = { botName: this.config.name, chatId, leadModePrompt: this.leadModePromptFor(chatId) };
 
     const rateLimiter = new RateLimiter(1500);
 
@@ -3000,7 +3019,7 @@ export class MessageBridge {
     const effectiveMessageId = messageId || `api-${chatId}-${Date.now()}`;
     options.onUpdate?.(initialState, effectiveMessageId, false);
 
-    const apiContext = { botName: this.config.name, chatId, groupMembers: options.groupMembers, groupId: options.groupId };
+    const apiContext = { botName: this.config.name, chatId, groupMembers: options.groupMembers, groupId: options.groupId, leadModePrompt: this.leadModePromptFor(chatId) };
 
     // Forward-declare for the onTeamEvent closure below (only assigned once;
     // const cannot be uninitialised — see same pattern in executeQuery).
@@ -3422,24 +3441,26 @@ export class MessageBridge {
         sessionId: session.sessionId,
         engine: engineName,
         hasActiveGoal: !!session.activeGoal,
+        // [design-note X] lead mode keeps the lead's context small
+        contextLimitTokens: isTeamMemberChat(chatId) ? undefined : leadRolloverThreshold(this.config.leadTeam),
       });
       this.logger.debug({ chatId, source, ...decision, transcriptPath: undefined }, 'session rollover check');
       if (!decision.rollover) return { rolledOver: false };
-      const handoffReminder = this.buildHandoffReminder(chatId, decision.idleMs ?? 0);
+      const handoffReminder = this.buildHandoffReminder(chatId, decision.idleMs ?? 0, decision.reason, decision.contextTokens);
       const previousSessionId = this.sessionManager.rolloverSession(chatId);
       try {
-        await this.releaseChatExecutor(chatId, 'idle-compacted-rollover');
+        await this.releaseChatExecutor(chatId, `${decision.reason}-rollover`);
       } catch (err) {
         this.logger.warn({ err, chatId }, 'rollover: failed to release persistent executor');
       }
       const idleHours = Math.round(((decision.idleMs ?? 0) / 3_600_000) * 10) / 10;
-      this.logger.info({ chatId, source, previousSessionId, idleHours, handoff: !!handoffReminder }, 'session rolled over: idle + compacted');
+      this.logger.info({ chatId, source, previousSessionId, idleHours, reason: decision.reason, contextTokens: decision.contextTokens, handoff: !!handoffReminder }, `session rolled over: ${decision.reason}`);
       this.audit.log({
         event: 'session_rollover',
         botName: this.config.name,
         chatId,
         userId,
-        meta: { source, previousSessionId, idleHours, handoff: !!handoffReminder },
+        meta: { source, previousSessionId, idleHours, reason: decision.reason, ...(decision.contextTokens !== undefined ? { contextTokens: decision.contextTokens } : {}), handoff: !!handoffReminder },
       });
       return { rolledOver: true, handoffReminder };
     } catch (err) {
@@ -3452,7 +3473,7 @@ export class MessageBridge {
    * [design-note T] 从 SessionRegistry 取本群最近几轮（只含真正到达 bot 的回合）
    * 渲染成交接块。没有 registry / 没有记录 → undefined（新会话照开，只是不带交接）。
    */
-  private buildHandoffReminder(chatId: string, idleMs: number): string | undefined {
+  private buildHandoffReminder(chatId: string, idleMs: number, reason?: string, contextTokens?: number): string | undefined {
     if (!this.sessionRegistry) return undefined;
     try {
       const record = this.sessionRegistry.findByChatId(chatId);
@@ -3460,7 +3481,7 @@ export class MessageBridge {
       const turns: HandoffTurn[] = this.sessionRegistry
         .getMessages(record.id)
         .map(m => ({ role: m.role, text: m.text, timestamp: m.timestamp }));
-      return renderHandoffReminder({ turns, idleMs });
+      return renderHandoffReminder({ turns, idleMs, reason, contextTokens });
     } catch (err) {
       this.logger.warn({ err, chatId }, 'rollover: failed to build handoff reminder');
       return undefined;

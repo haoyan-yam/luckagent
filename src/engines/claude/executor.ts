@@ -173,6 +173,8 @@ export interface ApiContext {
   groupMembers?: string[];
   /** Group ID — used to build grouptalk chatIds for inter-bot communication. */
   groupId?: string;
+  /** Lead-mode system-prompt section (bots with `leadTeam`, user-facing chats only). */
+  leadModePrompt?: string;
 }
 
 /**
@@ -380,6 +382,7 @@ export class ClaudeExecutor {
       appendSections.push(
         `## Luckagent API\nYou are running as bot "${apiContext.botName}" in chat "${apiContext.chatId}".\nUse the /luckagent skill for full API documentation (agent bus, scheduling, bot management).`
       );
+      if (apiContext.leadModePrompt) appendSections.push(apiContext.leadModePrompt);
 
       // Agent Teams namespace guidance: the team config lives at
       // ~/.claude/teams/{name}/, which is shared across all bots and chats

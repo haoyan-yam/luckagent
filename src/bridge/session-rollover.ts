@@ -33,9 +33,11 @@ const HANDOFF_MAX_LAST_REPLY_CHARS = 1500;
 
 export interface RolloverDecision {
   rollover: boolean;
-  /** 机器可读原因：disabled / no-session / engine / active-goal / no-transcript / not-idle / not-compacted / idle-compacted */
+  /** 机器可读原因：disabled / no-session / engine / active-goal / no-transcript / not-idle / not-compacted / idle-compacted / context-size */
   reason: string;
   idleMs?: number;
+  /** 上一次调用的上下文 token 数（仅在传了 contextLimitTokens 时读取） */
+  contextTokens?: number;
   compacted?: boolean;
   transcriptPath?: string;
 }
@@ -54,6 +56,49 @@ export function rolloverDisabled(env: NodeJS.ProcessEnv = process.env): boolean 
 
 export function transcriptPathFor(cwd: string, sessionId: string, homeDir?: string): string {
   return path.join(claudeProjectsDir(cwd, homeDir), `${sessionId}.jsonl`);
+}
+
+const CONTEXT_TAIL_BYTES = 512 * 1024;
+
+/**
+ * [design-note X] transcript 里最后一次主会话 assistant 调用的上下文 token 数
+ * （input + cache_read + cache_creation）。只读文件尾部；读不到 → undefined。
+ */
+export function lastContextTokens(filePath: string): number | undefined {
+  let fd: number | undefined;
+  try {
+    const size = fs.statSync(filePath).size;
+    const start = Math.max(0, size - CONTEXT_TAIL_BYTES);
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    const lines = buf.toString('utf8').split('\n');
+    if (start > 0) lines.shift(); // 第一行可能被截断
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.includes('"usage"') || !line.includes('"assistant"')) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row.type !== 'assistant' || row.isSidechain) continue;
+        const u = row.message?.usage;
+        if (!u) continue;
+        return (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+      } catch {
+        /* 半行或非 JSON，跳过 */
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 /** 增量扫描状态：找到过压缩标记就永远为 true；否则记住扫到哪，下次只扫新增部分。 */
@@ -119,6 +164,11 @@ export interface DecideRolloverOpts {
   hasActiveGoal?: boolean;
   now?: number;
   idleMs?: number;
+  /**
+   * [design-note X] 指挥模式：上一次调用的上下文达到这个 token 数就换会话，
+   * 不要求空闲或压缩过。未传 = 不按大小判定。
+   */
+  contextLimitTokens?: number;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
 }
@@ -139,6 +189,12 @@ export function decideRollover(opts: DecideRolloverOpts): RolloverDecision {
   }
   const now = opts.now ?? Date.now();
   const idleMs = Math.max(0, now - mtimeMs);
+  if (opts.contextLimitTokens && opts.contextLimitTokens > 0) {
+    const contextTokens = lastContextTokens(transcriptPath);
+    if (contextTokens !== undefined && contextTokens >= opts.contextLimitTokens) {
+      return { rollover: true, reason: 'context-size', idleMs, contextTokens, transcriptPath };
+    }
+  }
   const threshold = opts.idleMs ?? rolloverIdleMs(env);
   if (idleMs < threshold) return { rollover: false, reason: 'not-idle', idleMs, transcriptPath };
 
@@ -156,6 +212,9 @@ export interface HandoffTurn {
 export interface RenderHandoffOpts {
   turns: HandoffTurn[];
   idleMs: number;
+  /** 换会话的原因；context-size 时首句改为说明上下文到了阈值 */
+  reason?: string;
+  contextTokens?: number;
   maxTurns?: number;
   maxTurnChars?: number;
   maxLastReplyChars?: number;
@@ -215,7 +274,9 @@ export function renderHandoffReminder(opts: RenderHandoffOpts): string | undefin
 
   const lines: string[] = [];
   lines.push(
-    `本群的上一个会话已空闲 ${formatIdle(opts.idleMs)} 且经历过上下文压缩，本条消息起已切换到一个全新会话（旧会话历史不再在你的上下文里）。`,
+    opts.reason === 'context-size'
+      ? `本群的上一个会话上下文已达约 ${Math.round((opts.contextTokens ?? 0) / 1000)}k token（指挥模式按阈值自动换会话，以节省消耗），本条消息起已切换到一个全新会话（旧会话历史不再在你的上下文里）。`
+      : `本群的上一个会话已空闲 ${formatIdle(opts.idleMs)} 且经历过上下文压缩，本条消息起已切换到一个全新会话（旧会话历史不再在你的上下文里）。`,
     `项目目录里的文件、outputs 产物、项目记忆（CLAUDE.md 与 memory 目录）都还在，请优先以它们为准。下面是旧会话最近几轮的交接摘要（可能截断）：`,
     '"""',
   );

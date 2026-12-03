@@ -2,6 +2,7 @@ import type { BotRegistry, RegisteredBot } from '../api/bot-registry.js';
 import type { MessageBridge } from '../bridge/message-bridge.js';
 import type { Logger } from '../utils/logger.js';
 import type { AgentTeamStore, TeamAgent, TeamMessage, TeamRun, TeamTask } from './team-store.js';
+import { MEMBER_EVIDENCE_RULES } from './lead-mode.js';
 
 export interface AgentTeamSupervisorOptions {
   registry: BotRegistry;
@@ -490,6 +491,7 @@ export class AgentTeamSupervisor {
       '',
       'When useful, update task status/results with `luckagent teams tasks update`, send messages with `luckagent teams send`, and create more tasks for other members.',
       'Finish this turn with a concise report of what you did, what remains blocked, and which team task/message IDs you touched.',
+      MEMBER_EVIDENCE_RULES,
     ].join('\n');
   }
 }

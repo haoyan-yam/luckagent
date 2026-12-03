@@ -1,0 +1,92 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_LEAD_ROLLOVER_TOKENS,
+  MEMBER_EVIDENCE_RULES,
+  buildLeadModePrompt,
+  isTeamMemberChat,
+  leadRolloverThreshold,
+  normalizeLeadTeam,
+} from '../src/agent-teams/lead-mode.js';
+
+describe('normalizeLeadTeam', () => {
+  it('accepts an object or a bare team name', () => {
+    expect(normalizeLeadTeam({ team: ' ds-v2 ' })).toEqual({ team: 'ds-v2' });
+    expect(normalizeLeadTeam('ds-v2')).toEqual({ team: 'ds-v2' });
+    expect(normalizeLeadTeam({ team: 'ds', rolloverAtTokens: 60000.9 })).toEqual({ team: 'ds', rolloverAtTokens: 60000 });
+    expect(normalizeLeadTeam({ team: 'ds', rolloverAtTokens: 0 })).toEqual({ team: 'ds', rolloverAtTokens: 0 });
+  });
+
+  it('drops invalid input', () => {
+    for (const v of [undefined, null, '', '  ', 42, {}, { team: '' }, { team: 3 }]) {
+      expect(normalizeLeadTeam(v)).toBeUndefined();
+    }
+    expect(normalizeLeadTeam({ team: 'ds', rolloverAtTokens: -1 })).toEqual({ team: 'ds' });
+    expect(normalizeLeadTeam({ team: 'ds', rolloverAtTokens: 'big' })).toEqual({ team: 'ds' });
+  });
+});
+
+describe('leadRolloverThreshold', () => {
+  it('defaults to 80k, honours overrides, 0 disables, no lead → undefined', () => {
+    expect(leadRolloverThreshold(undefined)).toBeUndefined();
+    expect(leadRolloverThreshold({ team: 'ds' })).toBe(DEFAULT_LEAD_ROLLOVER_TOKENS);
+    expect(DEFAULT_LEAD_ROLLOVER_TOKENS).toBe(80_000);
+    expect(leadRolloverThreshold({ team: 'ds', rolloverAtTokens: 50_000 })).toBe(50_000);
+    expect(leadRolloverThreshold({ team: 'ds', rolloverAtTokens: 0 })).toBeUndefined();
+  });
+});
+
+describe('isTeamMemberChat', () => {
+  it('matches only synthetic team chats', () => {
+    expect(isTeamMemberChat('team:ds-v2:worker')).toBe(true);
+    expect(isTeamMemberChat('team:ds-v2:worker:run-1')).toBe(true);
+    expect(isTeamMemberChat('oc_241d70a771cf6a09819312fdc0f895f4')).toBe(false);
+    expect(isTeamMemberChat('lead:ds-v3:A')).toBe(false);
+  });
+});
+
+describe('buildLeadModePrompt', () => {
+  const roster = [
+    { name: 'worker', engine: 'deepseek', role: 'executor', status: 'idle' },
+    { name: 'checker', engine: 'deepseek', role: 'checker', status: 'idle' },
+    { name: 'old', engine: 'deepseek', status: 'stopped' },
+  ];
+
+  it('names the team and active members and uses the real CLI commands', () => {
+    const p = buildLeadModePrompt('ds-v2', roster);
+    expect(p).toContain('## 指挥模式');
+    expect(p).toContain('团队 `ds-v2` 的指挥');
+    expect(p).toContain('- worker（deepseek，executor）');
+    expect(p).toContain('- checker（deepseek，checker）');
+    expect(p).not.toContain('- old');
+    expect(p).toContain(`luckagent teams dispatch ds-v2 worker "<标题>" --id --description - <<'EOF'`);
+    expect(p).toContain('luckagent teams wait ds-v2 $a');
+    expect(p).toContain('不用加载 luckagent-team skill');
+    expect(p).toContain('不超过 5 次工具调用');
+  });
+
+  it('makes the checker mandatory for inventory tasks only when the team has one', () => {
+    expect(buildLeadModePrompt('ds-v2', roster)).toContain('检索/盘点类必须同时派 checker');
+    const noChecker = buildLeadModePrompt('ds-v2', [roster[0]]);
+    expect(noChecker).not.toContain('必须同时派 checker');
+    expect(noChecker).toContain('最好再派一个成员独立做一份');
+  });
+
+  it('falls back to the first member when there is no "worker"', () => {
+    const p = buildLeadModePrompt('t', [{ name: 'coder', engine: 'deepseek' }]);
+    expect(p).toContain('luckagent teams dispatch t coder "<标题>"');
+  });
+
+  it('tells the lead how to recover when the roster is unavailable or empty', () => {
+    expect(buildLeadModePrompt('t')).toContain('luckagent teams status t --summary');
+    expect(buildLeadModePrompt('t', [])).toContain('luckagent teams agents spawn t <name> --engine deepseek');
+  });
+});
+
+describe('MEMBER_EVIDENCE_RULES', () => {
+  it('asks for an evidence section and reverse verification for tests', () => {
+    expect(MEMBER_EVIDENCE_RULES).toContain('"Evidence" section');
+    expect(MEMBER_EVIDENCE_RULES).toContain('exit codes');
+    expect(MEMBER_EVIDENCE_RULES).toContain('git diff --stat');
+    expect(MEMBER_EVIDENCE_RULES).toContain('temporarily break the code under test');
+  });
+});

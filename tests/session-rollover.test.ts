@@ -7,6 +7,7 @@ import {
   _resetScanCache,
   decideRollover,
   renderHandoffReminder,
+  lastContextTokens,
   rolloverDisabled,
   rolloverIdleMs,
   transcriptHasCompaction,
@@ -253,5 +254,57 @@ describe('SessionManager.rolloverSession', () => {
       delete process.env.SESSION_STORE_DIR;
       fs.rmSync(store, { recursive: true, force: true });
     }
+  });
+});
+
+describe('[design-note X] lastContextTokens / context-size rollover', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-tokens-'));
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const asst = (ctx: number, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ type: 'assistant', ...extra, message: { usage: { input_tokens: 5, cache_read_input_tokens: ctx - 105, cache_creation_input_tokens: 100, output_tokens: 9 } } });
+
+  it('returns the last main-chain assistant context, skipping sidechain and tool lines', () => {
+    const f = path.join(dir, 's.jsonl');
+    fs.writeFileSync(f, [asst(40_000), asst(70_000), asst(999_999, { isSidechain: true }), '{"type":"user","message":{"content":"x"}}', 'not json'].join('\n') + '\n');
+    expect(lastContextTokens(f)).toBe(70_000);
+  });
+
+  it('handles missing files, no usage, and huge transcripts (reads only the tail)', () => {
+    expect(lastContextTokens(path.join(dir, 'none.jsonl'))).toBeUndefined();
+    const f = path.join(dir, 'u.jsonl');
+    fs.writeFileSync(f, '{"type":"user"}\n');
+    expect(lastContextTokens(f)).toBeUndefined();
+    const big = path.join(dir, 'big.jsonl');
+    fs.writeFileSync(big, asst(10_000) + '\n' + ('{"type":"user","pad":"' + 'x'.repeat(1000) + '"}\n').repeat(700) + asst(55_000) + '\n');
+    expect(lastContextTokens(big)).toBe(55_000);
+  });
+
+  it('decideRollover: context-size wins without idle/compaction; below threshold falls back to idle rules', () => {
+    const cwd = path.join(dir, 'proj');
+    const sid = '33333333-4444-4555-8666-777777777777';
+    const p = transcriptPathFor(cwd, sid, dir);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, asst(85_000) + '\n');
+    const base = { cwd, sessionId: sid, engine: 'claude', homeDir: dir, env: {} as NodeJS.ProcessEnv };
+    const d = decideRollover({ ...base, contextLimitTokens: 80_000 });
+    expect(d).toMatchObject({ rollover: true, reason: 'context-size', contextTokens: 85_000 });
+    expect(decideRollover({ ...base, contextLimitTokens: 90_000 }).reason).toBe('not-idle');
+    expect(decideRollover(base).reason).toBe('not-idle');
+    expect(decideRollover({ ...base, contextLimitTokens: 80_000, hasActiveGoal: true }).reason).toBe('active-goal');
+    expect(decideRollover({ ...base, contextLimitTokens: 80_000, env: { LUCKAGENT_ROLLOVER_DISABLED: '1' } }).reason).toBe('disabled');
+  });
+
+  it('renderHandoffReminder words the context-size reason', () => {
+    const turns = [{ role: 'user' as const, text: '做个盘点', timestamp: 1 }, { role: 'assistant' as const, text: '好了', timestamp: 2 }];
+    const out = renderHandoffReminder({ turns, idleMs: 0, reason: 'context-size', contextTokens: 84_400 })!;
+    expect(out).toContain('上下文已达约 84k token');
+    expect(out).not.toContain('已空闲');
+    expect(renderHandoffReminder({ turns, idleMs: 4 * 3_600_000 })).toContain('已空闲');
   });
 });

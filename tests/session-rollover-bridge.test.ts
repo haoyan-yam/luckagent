@@ -242,3 +242,116 @@ describe('executeApiTask (scheduled daily report / API tasks) honours rollover',
     }
   });
 });
+
+describe('[design-note X] lead mode', () => {
+  function writeUsageTranscript(cwd: string, contextTokens: number, ageMs = 60_000) {
+    const p = transcriptPathFor(cwd, SID);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const usage = { input_tokens: 10, cache_read_input_tokens: contextTokens - 1010, cache_creation_input_tokens: 1000, output_tokens: 50 };
+    fs.writeFileSync(p, '{"type":"user"}\n' + JSON.stringify({ type: 'assistant', message: { id: 'm1', usage } }) + '\n');
+    const t = (Date.now() - ageMs) / 1000;
+    fs.utimesSync(p, t, t);
+  }
+
+  function makeLeadBridge(cwd: string, leadTeam?: { team: string; rolloverAtTokens?: number }) {
+    const config = { ...makeConfig(cwd), ...(leadTeam ? { leadTeam } : {}) } as BotConfigBase;
+    const bridge = new MessageBridge(config, logger, makeSender()) as any;
+    bridge.releaseChatExecutor = vi.fn(async () => {});
+    bridge.setAgentTeamStore({
+      listAgents: () => [
+        { name: 'worker', engine: 'deepseek', role: 'executor', status: 'idle' },
+        { name: 'checker', engine: 'deepseek', role: 'checker', status: 'idle' },
+      ],
+    });
+    return bridge;
+  }
+
+  function destroy(bridge: any) {
+    try {
+      bridge.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  it('rolls a lead chat over once the last context passes the threshold, without idle/compaction', async () => {
+    const cwd = path.join(tmp, 'proj');
+    writeUsageTranscript(cwd, 90_000);
+    const bridge = makeLeadBridge(cwd, { team: 'ds-v2' });
+    bridge.sessionManager.setSessionId('chat-lead', SID, 'claude');
+    bridge.sessionRegistry = {
+      findByChatId: () => ({ id: 'reg-1' }),
+      getMessages: () => [
+        { role: 'user', text: '盘点环境变量', timestamp: 1 },
+        { role: 'assistant', text: '盘点完成，43 个', timestamp: 2 },
+      ],
+    };
+    const r = await bridge.maybeRolloverSession('chat-lead', bridge.sessionManager.getSession('chat-lead'), 'claude', 'u1', 'message');
+    expect(r.rolledOver).toBe(true);
+    expect(r.handoffReminder).toContain('上下文已达约 90k token');
+    expect(r.handoffReminder).toContain('盘点完成，43 个');
+    expect(bridge.releaseChatExecutor).toHaveBeenCalledWith('chat-lead', 'context-size-rollover');
+    const ev = auditCalls.find((c) => c.event === 'session_rollover');
+    expect(ev.reason).toBe('context-size');
+    expect(ev.contextTokens).toBe(90_000);
+    destroy(bridge);
+  });
+
+  it('keeps the session below the threshold, honours rolloverAtTokens, and 0 disables', async () => {
+    const cwd = path.join(tmp, 'proj');
+    writeUsageTranscript(cwd, 70_000);
+    for (const [lead, expected] of [
+      [{ team: 'ds-v2' }, false],
+      [{ team: 'ds-v2', rolloverAtTokens: 60_000 }, true],
+      [{ team: 'ds-v2', rolloverAtTokens: 0 }, false],
+    ] as const) {
+      _resetScanCache();
+      const bridge = makeLeadBridge(cwd, lead);
+      bridge.sessionManager.setSessionId('chat-lead', SID, 'claude');
+      const r = await bridge.maybeRolloverSession('chat-lead', bridge.sessionManager.getSession('chat-lead'), 'claude', 'u1', 'message');
+      expect(r.rolledOver).toBe(expected);
+      destroy(bridge);
+    }
+  });
+
+  it('never applies the size trigger to team member chats or to bots without leadTeam', async () => {
+    const cwd = path.join(tmp, 'proj');
+    writeUsageTranscript(cwd, 150_000);
+    const lead = makeLeadBridge(cwd, { team: 'ds-v2' });
+    lead.sessionManager.setSessionId('team:ds-v2:worker', SID, 'deepseek');
+    const r1 = await lead.maybeRolloverSession('team:ds-v2:worker', lead.sessionManager.getSession('team:ds-v2:worker'), 'deepseek', 'agent-team-supervisor', 'api');
+    expect(r1.rolledOver).toBe(false);
+    destroy(lead);
+
+    const plain = makeLeadBridge(cwd);
+    plain.sessionManager.setSessionId('chat-x', SID, 'claude');
+    const r2 = await plain.maybeRolloverSession('chat-x', plain.sessionManager.getSession('chat-x'), 'claude', 'u1', 'message');
+    expect(r2.rolledOver).toBe(false);
+    destroy(plain);
+  });
+
+  it('injects the lead-mode prompt for user-facing chats only', async () => {
+    const cwd = path.join(tmp, 'proj');
+    const bridge = makeLeadBridge(cwd, { team: 'ds-v2' });
+    const seen: Record<string, any> = {};
+    bridge.runOneTurn = vi.fn(async (chatId: string, _e: string, opts: any) => {
+      seen[chatId] = opts.apiContext;
+      throw new Error('stop-here');
+    });
+    await bridge.executeApiTask({ prompt: 'hi', chatId: 'oc_user_chat' });
+    await bridge.executeApiTask({ prompt: 'hi', chatId: 'team:ds-v2:worker' });
+    expect(seen['oc_user_chat'].leadModePrompt).toContain('团队 `ds-v2` 的指挥');
+    expect(seen['oc_user_chat'].leadModePrompt).toContain('- checker（deepseek，checker）');
+    expect(seen['team:ds-v2:worker'].leadModePrompt).toBeUndefined();
+    destroy(bridge);
+
+    const plain = makeLeadBridge(cwd);
+    plain.runOneTurn = vi.fn(async (chatId: string, _e: string, opts: any) => {
+      seen['plain'] = opts.apiContext;
+      throw new Error('stop-here');
+    });
+    await plain.executeApiTask({ prompt: 'hi', chatId: 'oc_user_chat' });
+    expect(seen['plain'].leadModePrompt).toBeUndefined();
+    destroy(plain);
+  });
+});

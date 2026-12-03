@@ -447,6 +447,8 @@ describe('AgentTeamSupervisor', () => {
     expect(store.listMessages('demo', 'reviewer', true)).toHaveLength(0);
     expect(pending.map((run) => run.prompt).join('\n')).toContain(`#${apiTask.id}`);
     expect(pending.map((run) => run.prompt).join('\n')).toContain(`#${uiTask.id}`);
+    // [design-note X] every member prompt carries the evidence rules
+    for (const run of pending) expect(run.prompt).toContain('"Evidence" section');
 
     for (const run of pending) {
       run.resolve({ success: true, responseText: 'verified', sessionId: run.chatId });
