@@ -225,12 +225,21 @@ Lead path:
 luckagent teams create <team> --description "..."
 luckagent teams agents spawn <team> <agent> --role "runtime" --prompt "Own runtime work."
 luckagent teams dispatch <team> <agent> "Fix update package" --description "Self-contained scope." --plain
+a=$(luckagent teams dispatch <team> <agent> "Title" --id --description - <<'EOF'
+Multi-line goal / scope / acceptance command / output format
+EOF
+)
+luckagent teams wait <team> $a        # blocks until done; exit 0 done, 1 blocked/deleted, 2 timeout
 luckagent teams status <team> --summary
 luckagent teams runs list <team>
 ```
 
 `dispatch` is the smooth path: it creates a task, assigns it to the agent, and
-sends the wake-up message in one command.
+sends the wake-up message in one command. With `--id` it prints only the task
+id, and `--description -` reads the description from stdin. `teams wait` polls
+until every listed task is completed, deleted or blocked, then prints each
+result (truncated to `--max-chars`, default 4000), so dispatch + wait + report
+is a single tool call.
 
 To parallelize independent verification, dispatch multiple pending tasks to the
 same reviewer/verifier. The supervisor starts one run per ready task, up to

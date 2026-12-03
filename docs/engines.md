@@ -78,6 +78,16 @@
 
 各服务商模型能力仍以实际模型为准；管理台费用可能是运行时估算，实际账单以服务商为准。
 
+## 混用：Claude 指挥、DeepSeek 执行
+
+一个 bot 进程只连一个服务商，Claude Code 的子 agent 也不能单独换服务商。要让 Claude 只负责指挥、具体工作交给 DeepSeek，用 Agent Teams：给团队成员指定 `--engine deepseek`（成员引擎只认 `claude` / `deepseek`），再在 `bots.json` 给负责指挥的 bot 配置：
+
+```json
+"leadTeam": "ds-team"
+```
+
+也可以写成 `{"team": "ds-team", "rolloverAtTokens": 80000}`，`rolloverAtTokens` 设为 `0` 时不按上下文大小换会话。团队存在本机的 `agent-teams.db`，每台机器要各自建好。规则和实测数据见[设计笔记 X](design-notes.md)。
+
 ## 旧配置与 CLI 安装
 
 旧 `.env` 配置继续支持：
