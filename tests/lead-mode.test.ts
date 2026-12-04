@@ -5,6 +5,7 @@ import {
   buildLeadModePrompt,
   isTeamMemberChat,
   leadRolloverThreshold,
+  memberRolloverThreshold,
   normalizeLeadTeam,
 } from '../src/agent-teams/lead-mode.js';
 
@@ -62,13 +63,19 @@ describe('buildLeadModePrompt', () => {
     expect(p).toContain('luckagent teams wait ds-v2 $a');
     expect(p).toContain('不用加载 luckagent-team skill');
     expect(p).toContain('不超过 5 次工具调用');
+    expect(p).toContain('在前台执行');
+    expect(p).toContain('不要 `run_in_background`');
+    expect(p).toContain('不要先回一句「正在等」');
+    expect(p).toContain('不要带 `--need-notification`');
   });
 
   it('makes the checker mandatory for inventory tasks only when the team has one', () => {
     expect(buildLeadModePrompt('ds-v2', roster)).toContain('检索/盘点类必须同时派 checker');
+    expect(buildLeadModePrompt('ds-v2', roster)).toContain('不要读 worker 的报告、任务结果或产出文件');
     const noChecker = buildLeadModePrompt('ds-v2', [roster[0]]);
     expect(noChecker).not.toContain('必须同时派 checker');
     expect(noChecker).toContain('最好再派一个成员独立做一份');
+    expect(noChecker).toContain('不要看其他成员的结果');
   });
 
   it('falls back to the first member when there is no "worker"', () => {
@@ -88,5 +95,14 @@ describe('MEMBER_EVIDENCE_RULES', () => {
     expect(MEMBER_EVIDENCE_RULES).toContain('exit codes');
     expect(MEMBER_EVIDENCE_RULES).toContain('git diff --stat');
     expect(MEMBER_EVIDENCE_RULES).toContain('temporarily break the code under test');
+  });
+});
+
+describe('memberRolloverThreshold', () => {
+  it('defaults to 60k, honours the env override, 0 disables, junk falls back', () => {
+    expect(memberRolloverThreshold({})).toBe(60_000);
+    expect(memberRolloverThreshold({ LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS: '40000' })).toBe(40_000);
+    expect(memberRolloverThreshold({ LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS: '0' })).toBeUndefined();
+    expect(memberRolloverThreshold({ LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS: 'abc' })).toBe(60_000);
   });
 });

@@ -1,5 +1,6 @@
 import type { BotRegistry, RegisteredBot } from '../api/bot-registry.js';
 import type { MessageBridge } from '../bridge/message-bridge.js';
+import type { ToolCall } from '../types.js';
 import type { Logger } from '../utils/logger.js';
 import type { AgentTeamStore, TeamAgent, TeamMessage, TeamRun, TeamTask } from './team-store.js';
 import { MEMBER_EVIDENCE_RULES } from './lead-mode.js';
@@ -127,6 +128,15 @@ export class AgentTeamSupervisor {
     return this.options.registry.get('luckagent') ?? this.options.registry.listRegistered()[0];
   }
 
+  /**
+   * [design-note X] User-facing activity cards come from the bot that leads
+   * this team (it is the one in the user's chat), not from the execution host.
+   */
+  private selectDisplayBot(teamName: string): RegisteredBot | undefined {
+    return this.options.registry.listRegistered().find((bot) => bot.config.leadTeam?.team === teamName)
+      ?? this.selectExecutionBot();
+  }
+
   private recoverStaleRunningRuns(): void {
     for (const team of this.options.store.listTeams()) {
       for (const run of this.options.store.listRuns(team.name)) {
@@ -244,6 +254,14 @@ export class AgentTeamSupervisor {
         onUpdate: (state) => {
           const current = this.options.store.getRun(teamName, run.id);
           if (!current || current.status !== 'running') return;
+          // [design-note X] While running, the run output is the member's
+          // latest step so the lead's card can show live progress; the final
+          // reply replaces it when the run completes.
+          const step = formatMemberStep(state.toolCalls);
+          if (step) {
+            if (current.output !== step) this.options.store.updateRun(teamName, run.id, { output: step });
+            return;
+          }
           const output = state.responseText?.trim();
           if (output) {
             this.options.store.appendRunOutput(teamName, run.id, output);
@@ -431,7 +449,7 @@ export class AgentTeamSupervisor {
     if (!team || team.status !== 'active') return;
     const chatIds = team.displayChatIds;
     if (chatIds.length === 0) return;
-    const bot = this.selectExecutionBot();
+    const bot = this.selectDisplayBot(teamName);
     const bridge = bot?.bridge as MessageBridge & { sendAgentActivityCard?: (chatId: string, body: string) => Promise<void> };
     if (!bridge?.sendAgentActivityCard) return;
     const cardBody = [
@@ -505,4 +523,15 @@ function truncateActivity(text: string | undefined, max = 800): string {
 function messageReferencesTask(message: TeamMessage, taskId: number): boolean {
   const text = `${message.summary ?? ''}\n${message.body ?? ''}`;
   return text.includes(`#${taskId}`) || text.includes(`task ${taskId}`) || text.includes(`Task ${taskId}`);
+}
+
+const MEMBER_STEP_DETAIL_MAX = 80;
+
+/** "第 N 步 · <tool> <detail>" for the latest tool call; undefined when none yet. */
+export function formatMemberStep(toolCalls: ToolCall[] | undefined): string | undefined {
+  if (!toolCalls?.length) return undefined;
+  const last = toolCalls[toolCalls.length - 1];
+  const detail = (last.detail ?? '').replace(/\s+/g, ' ').trim();
+  const clipped = detail.length > MEMBER_STEP_DETAIL_MAX ? `${detail.slice(0, MEMBER_STEP_DETAIL_MAX)}…` : detail;
+  return `第 ${toolCalls.length} 步 · ${last.name}${clipped ? ` ${clipped}` : ''}`;
 }

@@ -48,6 +48,20 @@ export function normalizeLeadTeam(value: unknown): LeadTeamConfig | undefined {
   return { team, ...(rolloverAtTokens !== undefined ? { rolloverAtTokens } : {}) };
 }
 
+/**
+ * Team member runs (`team:*` chats) reuse one session per agent across tasks,
+ * so their context only grows. Roll a member over once its last turn reached
+ * this many tokens. `LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS` overrides; 0 disables.
+ */
+export const DEFAULT_MEMBER_ROLLOVER_TOKENS = 60_000;
+
+export function memberRolloverThreshold(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const raw = env.LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS?.trim();
+  const parsed = raw ? Number(raw) : NaN;
+  const t = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_MEMBER_ROLLOVER_TOKENS;
+  return t > 0 ? t : undefined;
+}
+
 export function leadRolloverThreshold(lead: LeadTeamConfig | undefined): number | undefined {
   if (!lead) return undefined;
   const t = lead.rolloverAtTokens ?? DEFAULT_LEAD_ROLLOVER_TOKENS;
@@ -85,8 +99,8 @@ export function buildLeadModePrompt(team: string, members?: LeadRosterMember[]):
     '调用预算：每个任务不超过 5 次工具调用（派单加等待 1 次、验收 1 次；有返工再各加 1 次），然后直接回复。',
     '',
     '1. **不替成员干活**：派单前不读代码、不检索。派单只写目标、范围（文件/目录）、验收命令、产出格式。成员卡住了再补信息。',
-    `2. **一次派完**：能并行的子任务一次全派。${hasChecker ? '**检索/盘点类必须同时派 checker 独立做一份**，不能用自己跑的正则代替；每一列（不只是条目清单）都要能对账，派单时写明双方的产出路径和列格式。' : '检索/盘点类最好再派一个成员独立做一份用来对账。'}`,
-    '3. **等待只用 `luckagent teams wait`**，中途不看进度。',
+    `2. **一次派完**：能并行的子任务一次全派。${hasChecker ? '**检索/盘点类必须同时派 checker 独立做一份**，不能用自己跑的正则代替；每一列（不只是条目清单）都要能对账，派单时写明双方的产出路径和列格式。给 checker 的单里写明「背靠背独立完成：不要读 worker 的报告、任务结果或产出文件」。' : '检索/盘点类最好再派一个成员独立做一份用来对账，单里写明不要看其他成员的结果。'}`,
+    '3. **等待只用 `luckagent teams wait`，在前台执行**：不要 `run_in_background`，不要自己写轮询循环，中途不看进度。拿到结果后在同一轮里验收并回复主人，不要先回一句「正在等」就结束这一轮（后台任务结束后补的回复不会发到群里）。',
     '4. **验收的所有检查合并成一条命令**，按以下顺序，够了就停：',
     '   1. 读成员报告里的「证据」段，缺证据直接打回，不自己补；',
     '   2. 只跑验收命令，输出用 `tail` / `grep` 截短；',
@@ -95,6 +109,7 @@ export function buildLeadModePrompt(team: string, members?: LeadRosterMember[]):
     '   5. 测试类：要求有反向验证的输出（被测代码改坏后测试变红），只核对这段输出，不自己重跑。',
     '5. **发现问题就打回，不自己重做**：写清问题、期望和验收方式，派回给原成员，最多返工 2 轮。',
     '6. **回复主人不超过 15 行**：结果 / 返工几轮及原因 / 发现的问题 / 改动文件。',
+    '7. **开文档权限**：`lark-cli ... drive +member-add ... --as bot` 不要带 `--need-notification`（只对 `--as user` 有效，带了会报错重试）。',
   ].join('\n');
 }
 

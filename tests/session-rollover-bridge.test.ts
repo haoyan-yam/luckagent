@@ -314,14 +314,40 @@ describe('[design-note X] lead mode', () => {
     }
   });
 
-  it('never applies the size trigger to team member chats or to bots without leadTeam', async () => {
+  it('rolls team member chats over at the member threshold (any bot), without a handoff block', async () => {
+    const cwd = path.join(tmp, 'proj');
+    writeUsageTranscript(cwd, 65_000);
+    const host = makeLeadBridge(cwd); // execution host: no leadTeam of its own
+    host.sessionRegistry = {
+      findByChatId: () => ({ id: 'reg-1' }),
+      getMessages: () => [{ role: 'user', text: 'old member brief', timestamp: 1 }],
+    };
+    host.sessionManager.setSessionId('team:ds-v2:worker', SID, 'deepseek');
+    const r1 = await host.maybeRolloverSession('team:ds-v2:worker', host.sessionManager.getSession('team:ds-v2:worker'), 'deepseek', 'agent-team-supervisor', 'api');
+    expect(r1.rolledOver).toBe(true);
+    expect(r1.handoffReminder).toBeUndefined();
+    expect(host.releaseChatExecutor).toHaveBeenCalledWith('team:ds-v2:worker', 'context-size-rollover');
+    destroy(host);
+
+    _resetScanCache();
+    writeUsageTranscript(cwd, 50_000);
+    const below = makeLeadBridge(cwd);
+    below.sessionManager.setSessionId('team:ds-v2:worker', SID, 'deepseek');
+    const r2 = await below.maybeRolloverSession('team:ds-v2:worker', below.sessionManager.getSession('team:ds-v2:worker'), 'deepseek', 'agent-team-supervisor', 'api');
+    expect(r2.rolledOver).toBe(false);
+    destroy(below);
+  });
+
+  it('honours LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS=0 and never size-rolls plain user chats', async () => {
     const cwd = path.join(tmp, 'proj');
     writeUsageTranscript(cwd, 150_000);
-    const lead = makeLeadBridge(cwd, { team: 'ds-v2' });
-    lead.sessionManager.setSessionId('team:ds-v2:worker', SID, 'deepseek');
-    const r1 = await lead.maybeRolloverSession('team:ds-v2:worker', lead.sessionManager.getSession('team:ds-v2:worker'), 'deepseek', 'agent-team-supervisor', 'api');
+    vi.stubEnv('LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS', '0');
+    const host = makeLeadBridge(cwd);
+    host.sessionManager.setSessionId('team:ds-v2:worker', SID, 'deepseek');
+    const r1 = await host.maybeRolloverSession('team:ds-v2:worker', host.sessionManager.getSession('team:ds-v2:worker'), 'deepseek', 'agent-team-supervisor', 'api');
     expect(r1.rolledOver).toBe(false);
-    destroy(lead);
+    vi.unstubAllEnvs();
+    destroy(host);
 
     const plain = makeLeadBridge(cwd);
     plain.sessionManager.setSessionId('chat-x', SID, 'claude');
@@ -354,4 +380,81 @@ describe('[design-note X] lead mode', () => {
     expect(seen['plain'].leadModePrompt).toBeUndefined();
     destroy(plain);
   });
+});
+
+describe('[design-note X] lead progress on the card', () => {
+  const teamSnapshot = (running: boolean) => ({
+    team: { name: 'ds-v2', status: 'active', chatIds: [], displayChatIds: [] },
+    agents: [{ name: 'worker', status: running ? 'working' : 'idle' }],
+    tasks: running ? [{ id: 7, subject: '建文档', status: 'in_progress', owner: 'worker' }] : [],
+    runs: running ? [{ id: 'run-1', agentName: 'worker', taskId: 7, status: 'running', output: '第 3 步 · Bash lark-cli docs +create', updatedAt: 1 }] : [],
+  });
+
+  function makeStore(running: { value: boolean }) {
+    return {
+      listAgents: () => [{ name: 'worker', engine: 'deepseek', status: 'idle' }],
+      findTeamForChat: () => undefined,
+      getTeam: (name: string) => (name === 'ds-v2' ? { name, status: 'active' } : undefined),
+      status: () => teamSnapshot(running.value),
+    };
+  }
+
+  function makeBridge(cwd: string, leadTeam?: { team: string }, sender = makeSender()) {
+    const config = { ...makeConfig(cwd), ...(leadTeam ? { leadTeam } : {}) } as BotConfigBase;
+    const bridge = new MessageBridge(config, logger, sender) as any;
+    bridge.releaseChatExecutor = vi.fn(async () => {});
+    return bridge;
+  }
+
+  it('shows the lead team on a lead bot\'s user chat only while work is in flight', () => {
+    const cwd = path.join(tmp, 'proj');
+    const running = { value: true };
+    const lead = makeBridge(cwd, { team: 'ds-v2' });
+    lead.setAgentTeamStore(makeStore(running));
+    const base = { status: 'running', userPrompt: 'x', responseText: '', toolCalls: [] };
+
+    const busy = lead.enrichWithAgentTeams(base, 'oc_user');
+    expect(busy.teamState.name).toBe('ds-v2');
+    expect(busy.teamState.tasks[0].subject).toBe('建文档');
+    expect(busy.backgroundEvents[0].lastEvent).toBe('第 3 步 · Bash lark-cli docs +create');
+
+    running.value = false;
+    expect(lead.enrichWithAgentTeams(base, 'oc_user').teamState).toBeUndefined();
+    running.value = true;
+    expect(lead.enrichWithAgentTeams(base, 'team:ds-v2:worker').teamState).toBeUndefined();
+
+    const plain = makeBridge(cwd);
+    plain.setAgentTeamStore(makeStore(running));
+    expect(plain.enrichWithAgentTeams(base, 'oc_user').teamState).toBeUndefined();
+    for (const b of [lead, plain]) try { b.destroy(); } catch { /* ignore */ }
+  });
+
+  it('re-renders the running card while the lead blocks in one long tool call', async () => {
+    vi.stubEnv('LUCKAGENT_LEAD_PROGRESS_REFRESH_MS', '40');
+    const cwd = path.join(tmp, 'proj');
+    fs.mkdirSync(cwd, { recursive: true });
+    const updates: any[] = [];
+    const sender = { ...makeSender(), async updateCard(_id: string, state: any) { updates.push(state); return true; } };
+
+    const run = async (leadTeam?: { team: string }) => {
+      updates.length = 0;
+      const bridge = makeBridge(cwd, leadTeam, sender);
+      bridge.setAgentTeamStore(makeStore({ value: true }));
+      bridge.runOneTurn = vi.fn(async () => ({
+        stream: (async function* () {
+          await new Promise((r) => setTimeout(r, 2_000)); // the blocking `teams wait`
+          yield { type: 'result', subtype: 'success', result: 'done', session_id: SID, is_error: false };
+        })(),
+        finish: () => {},
+      }));
+      await bridge.executeQuery({ userId: 'u1', chatId: 'oc_user', text: 'go', messageId: 'm1', chatType: 'group' });
+      const teamUpdates = updates.filter((u) => u.teamState?.name === 'ds-v2' && u.status !== 'complete');
+      try { bridge.destroy(); } catch { /* ignore */ }
+      return teamUpdates.length;
+    };
+
+    expect(await run({ team: 'ds-v2' })).toBeGreaterThanOrEqual(1);
+    expect(await run()).toBe(0);
+    vi.unstubAllEnvs();
+  }, 15_000);
 });

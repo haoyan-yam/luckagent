@@ -54,7 +54,7 @@ import { sendCompletionNotice } from './notification-policy.js';
 import { SlashPickerController } from './slash-picker-controller.js';
 import { extractSpontaneousSnippet, formatSpontaneousCardBody } from './spontaneous-activity.js';
 import type { AgentTeamStore } from '../agent-teams/team-store.js';
-import { buildLeadModePrompt, isTeamMemberChat, leadRolloverThreshold, type LeadRosterMember } from '../agent-teams/lead-mode.js';
+import { buildLeadModePrompt, isTeamMemberChat, leadRolloverThreshold, memberRolloverThreshold, type LeadRosterMember } from '../agent-teams/lead-mode.js';
 import { buildAgentTeamCardSnapshot } from '../agent-teams/card-snapshot.js';
 
 export { isContextOverflowError, isStaleSessionError } from './error-classifiers.js';
@@ -70,6 +70,12 @@ const QUESTION_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes for user to answer
 /** How long a new turn waits for an aborting turn to drain (> the executor's 8 s drain cap). */
 const TURN_SLOT_WAIT_MS = 10_000;
 const TURN_SLOT_POLL_MS = 100;
+/** [design-note X] How often a lead bot's running card re-renders the team snapshot. */
+const DEFAULT_LEAD_PROGRESS_REFRESH_MS = 8_000;
+function leadProgressRefreshMs(): number {
+  const v = Number(process.env.LUCKAGENT_LEAD_PROGRESS_REFRESH_MS);
+  return Number.isFinite(v) && v >= 20 ? v : DEFAULT_LEAD_PROGRESS_REFRESH_MS;
+}
 /**
  * Window during which a freshly-resolved between-turn question card is reused
  * (updated in place) for the next sub-question of the same AskUserQuestion
@@ -1736,11 +1742,22 @@ export class MessageBridge {
 
   private enrichWithAgentTeams(state: CardState, chatId?: string): CardState {
     if (!this.agentTeamStore) return state;
-    const team = chatId ? this.agentTeamStore.findTeamForChat(chatId) : undefined;
+    let team = chatId ? this.agentTeamStore.findTeamForChat(chatId) : undefined;
+    // [design-note X] A lead bot's user chats show its team while there is
+    // work in flight, without needing `teams bind --display` per chat.
+    let leadFallback = false;
+    if (!team && chatId && this.config.leadTeam && !isTeamMemberChat(chatId)) {
+      const leadTeam = this.agentTeamStore.getTeam(this.config.leadTeam.team);
+      if (leadTeam?.status === 'active') {
+        team = leadTeam;
+        leadFallback = true;
+      }
+    }
     if (!team) return state;
     const snapshot = this.agentTeamStore.status(team.name);
     if (!snapshot) return state;
     const mapped = buildAgentTeamCardSnapshot(snapshot);
+    if (leadFallback && !mapped.teamState?.tasks?.length && !mapped.backgroundEvents?.length) return state;
     return {
       ...state,
       teamState: hasTeamState(state.teamState) ? state.teamState : mapped.teamState,
@@ -2573,6 +2590,28 @@ export class MessageBridge {
 
     let lastState: CardState = initialState;
 
+    // [design-note X] A lead's turn mostly sits in one blocking `teams wait`
+    // while members work elsewhere, so no stream events arrive to refresh the
+    // card. Re-render it periodically with the team snapshot (members, open
+    // tasks, each running member's latest step) until the stream ends.
+    let leadProgressTimer: ReturnType<typeof setInterval> | undefined;
+    const stopLeadProgress = () => {
+      if (leadProgressTimer) clearInterval(leadProgressTimer);
+      leadProgressTimer = undefined;
+    };
+    if (this.config.leadTeam && !isTeamMemberChat(chatId)) {
+      leadProgressTimer = setInterval(() => {
+        if (abortController.signal.aborted || lastState.status === 'complete' || lastState.status === 'error') return;
+        const snapshotState = lastState;
+        rateLimiter.schedule(() => {
+          if (!abortController.signal.aborted && leadProgressTimer) {
+            this.sender.updateCard(messageId, this.enrichWithAgentTeams(snapshotState, chatId));
+          }
+        });
+      }, leadProgressRefreshMs());
+      leadProgressTimer.unref?.();
+    }
+
     try {
       for await (const message of executionHandle.stream) {
         if (abortController.signal.aborted) break;
@@ -2730,6 +2769,7 @@ export class MessageBridge {
         }
       }
 
+      stopLeadProgress();
       await rateLimiter.cancelAndWait();
 
       // Force terminal state if stream ended without one
@@ -2945,6 +2985,7 @@ export class MessageBridge {
       await this.sendFinalCard(messageId, errorState, chatId);
     } finally {
       clearTimeout(timeoutId);
+      stopLeadProgress();
       if (idleTimerId) clearTimeout(idleTimerId);
       if (runningTask.questionTimeoutId) {
         clearTimeout(runningTask.questionTimeoutId);
@@ -3441,12 +3482,17 @@ export class MessageBridge {
         sessionId: session.sessionId,
         engine: engineName,
         hasActiveGoal: !!session.activeGoal,
-        // [design-note X] lead mode keeps the lead's context small
-        contextLimitTokens: isTeamMemberChat(chatId) ? undefined : leadRolloverThreshold(this.config.leadTeam),
+        // [design-note X] lead mode keeps the lead's context small; team
+        // members reuse one session per agent, so cap theirs too
+        contextLimitTokens: isTeamMemberChat(chatId) ? memberRolloverThreshold() : leadRolloverThreshold(this.config.leadTeam),
       });
       this.logger.debug({ chatId, source, ...decision, transcriptPath: undefined }, 'session rollover check');
       if (!decision.rollover) return { rolledOver: false };
-      const handoffReminder = this.buildHandoffReminder(chatId, decision.idleMs ?? 0, decision.reason, decision.contextTokens);
+      // Team member tasks are self-contained (the task carries its own brief),
+      // and the handoff wording is written for user chats — skip it there.
+      const handoffReminder = isTeamMemberChat(chatId)
+        ? undefined
+        : this.buildHandoffReminder(chatId, decision.idleMs ?? 0, decision.reason, decision.contextTokens);
       const previousSessionId = this.sessionManager.rolloverSession(chatId);
       try {
         await this.releaseChatExecutor(chatId, `${decision.reason}-rollover`);
