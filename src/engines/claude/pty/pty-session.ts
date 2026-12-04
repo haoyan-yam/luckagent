@@ -24,6 +24,56 @@ import type {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/**
+ * Env vars that tie a process to an enclosing Claude Code session. Stripped
+ * from the PTY child:
+ *  - CLAUDE_CODE_ENTRYPOINT / CLAUDECODE: a PTY session is INTERACTIVE by
+ *    definition. The parent (luckagent) runs under the Agent SDK, so its env
+ *    carries CLAUDE_CODE_ENTRYPOINT=sdk-cli / CLAUDECODE; the spawned `claude`
+ *    must use the interactive entrypoint marker — that marker is what selects
+ *    the Claude Code SUBSCRIPTION billing pool (vs the Agent-SDK credit pool)
+ *    post June-2026.
+ *  - the parent-session markers below: when pm2 (and so the bridge) was
+ *    started from inside a Claude Code session, its env keeps that session's
+ *    id / child-session flags forever. The spawned `claude` then registers as
+ *    a CHILD of that (long-dead) session and writes no transcript under
+ *    ~/.claude/projects/<cwd>/, so the jsonl scanner sees nothing and every
+ *    turn completes with an empty reply (observed live 2026-12-04).
+ * ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN are deliberately KEPT so traffic
+ * still routes through TeamClaude for Max-account load balancing.
+ */
+const PARENT_SESSION_ENV_KEYS = [
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDECODE',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_SESSION_ATTENDED',
+  'CLAUDE_CODE_EXECPATH',
+  'CLAUDE_PID',
+];
+const PARENT_SESSION_ENV_PREFIXES = ['CLAUDE_CODE_CHILD_', 'CLAUDE_CODE_MESSAGING_'];
+
+function isParentSessionEnvKey(key: string): boolean {
+  return PARENT_SESSION_ENV_KEYS.includes(key)
+    || PARENT_SESSION_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/** Child env for the PTY `claude`: inherited env + caller overrides, minus parent-session markers. */
+export function buildPtyChildEnv(
+  base: NodeJS.ProcessEnv,
+  overrides?: Record<string, string | undefined>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v !== undefined && !isParentSessionEnvKey(k)) env[k] = v;
+  }
+  if (overrides) {
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v !== undefined && !isParentSessionEnvKey(k)) env[k] = v;
+    }
+  }
+  return env;
+}
+
 /** Max bytes kept in the PTY output ring buffer. */
 const RING_CAP = 64 * 1024;
 
@@ -158,27 +208,7 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
       args.push('--model', opts.model);
     }
 
-    // Build the child env: process.env + caller overrides.
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined) env[k] = v;
-    }
-    if (opts.env) {
-      for (const [k, v] of Object.entries(opts.env)) {
-        if (v !== undefined) env[k] = v;
-      }
-    }
-    // A PTY session is INTERACTIVE by definition. The parent (luckagent) runs
-    // under the Agent SDK, so its env carries CLAUDE_CODE_ENTRYPOINT=sdk-cli /
-    // CLAUDECODE. We MUST strip those so the spawned `claude` uses the
-    // interactive entrypoint marker — that marker is what selects the Claude
-    // Code SUBSCRIPTION billing pool (vs the Agent-SDK credit pool) post
-    // June-2026. ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN are deliberately
-    // KEPT so traffic still routes through TeamClaude for Max-account load
-    // balancing — the entrypoint marker passes through that transparent proxy.
-    for (const k of ['CLAUDE_CODE_ENTRYPOINT', 'CLAUDECODE']) {
-      delete env[k];
-    }
+    const env = buildPtyChildEnv(process.env, opts.env);
 
     const claudePath = opts.pathToClaudeExecutable ?? 'claude';
     const cols = opts.cols ?? 120;
