@@ -63,6 +63,8 @@ export interface BotEntry {
   ttsVoice?: string;
   deepseek?: { apiKey?: string; model?: string; baseUrl?: string };
   minimax?: { apiKey?: string; model?: string; baseUrl?: string };
+  /** Lead mode: this bot leads an Agent Team. A bare string is shorthand for `{ team }`. */
+  leadTeam?: string | { team: string; rolloverAtTokens?: number };
   [key: string]: unknown;
 }
 
