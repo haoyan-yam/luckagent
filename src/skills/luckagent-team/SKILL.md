@@ -50,11 +50,28 @@ this skill or probe `list`/`status` first. The lead session is rolled over
 (with a handoff summary) once the last context passes `rolloverAtTokens`
 (default 80k; 0 disables). See docs/design-notes.md "X".
 
+Turning it on: the admin console bot form has a "指挥模式" section (switch,
+team, threshold). An empty team name means `<bot name lowercased>-team`; a
+missing team is created on save with `worker` + `checker` on DeepSeek. One
+team per lead bot. Restart the bridge to apply. Recommended lead connection:
+local Claude login (`modelConnection: "local"`).
+
 Lead-mode rules in short: don't redo members' work; dispatch everything at
-once; for inventory/search tasks also dispatch `checker` and reconcile every
-column; merge all verification into one command (evidence → acceptance
-commands → `git diff` → ≤5 spot checks); test tasks need reverse-verification
-output; send problems back (≤2 rework rounds); reply to the user in ≤15 lines.
+once; for inventory/search tasks also dispatch `checker` back-to-back (tell it
+not to read worker's results) and reconcile every column; run
+`luckagent teams wait` in the FOREGROUND in the same command as the dispatch
+(never `run_in_background`, never reply "waiting…" first — a reply produced
+after a background task returns does not reach the chat); merge all
+verification into one command (evidence → acceptance commands → `git diff` →
+≤5 spot checks); test tasks need reverse-verification output; send problems
+back (≤2 rework rounds); reply to the user in ≤15 lines.
+
+Runtime notes: members run on the execution host bot (`luckagent`, else the
+first registered bot) with its DeepSeek connection and working directory, so
+put target paths in the task. While the lead waits, its card refreshes every
+8s with each member's latest step (`LUCKAGENT_LEAD_PROGRESS_REFRESH_MS`).
+Member sessions (`team:*`) roll over at 60k context
+(`LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS`, 0 disables).
 
 ## Teammate Workflow
 

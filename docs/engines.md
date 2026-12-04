@@ -80,13 +80,26 @@
 
 ## 混用：Claude 指挥、DeepSeek 执行
 
-一个 bot 进程只连一个服务商，Claude Code 的子 agent 也不能单独换服务商。要让 Claude 只负责指挥、具体工作交给 DeepSeek，用 Agent Teams：给团队成员指定 `--engine deepseek`（成员引擎只认 `claude` / `deepseek`），再在 `bots.json` 给负责指挥的 bot 配置：
+一个 bot 进程只连一个服务商，Claude Code 的子 agent 也不能单独换服务商。要让 Claude 只负责指挥、具体工作交给 DeepSeek，用指挥模式（Agent Teams）：
+
+1. 负责指挥的 bot 选 Claude 连接，推荐「本机 Claude 登录」（`modelConnection: "local"`，走订阅；PTY 后端需要本机有 `claude` CLI）。
+2. 在管理台机器人表单的「指挥模式（可选）」里打开开关，团队名留空即按约定取 `<bot名小写>-team`，保存后重启桥接。团队不存在时保存即自动创建，带 `worker`、`checker` 两个 DeepSeek 成员；关闭开关只删 `leadTeam`，团队保留。
+
+等价的 `bots.json` 写法：
 
 ```json
-"leadTeam": "ds-team"
+"leadTeam": { "team": "luckbot-team", "rolloverAtTokens": 80000 }
 ```
 
-也可以写成 `{"team": "ds-team", "rolloverAtTokens": 80000}`，`rolloverAtTokens` 设为 `0` 时不按上下文大小换会话。团队存在本机的 `agent-teams.db`，每台机器要各自建好。规则和实测数据见[设计笔记 X](design-notes.md)。
+也可以简写成 `"leadTeam": "luckbot-team"`。`rolloverAtTokens` 是指挥换会话的阈值，默认 80000，设为 `0` 不按上下文大小换会话。用 CLI 自建团队时，给成员指定 `--engine deepseek`（成员引擎只认 `claude` / `deepseek`）。团队存在本机的 `agent-teams.db`，每台机器要各自建好；一个指挥 bot 用一个团队，共用会串单。
+
+运行时要知道的几点：
+
+- 成员借执行宿主 bot 的进程跑（registry 里名为 `luckagent` 的 bot，没有则取第一个注册的 bot），用宿主的 DeepSeek 连接和工作目录；派单里写明要操作的目录。
+- 指挥等成员时，卡片每 8 秒按团队状态刷新，显示成员最近一步；间隔用 `.env` 的 `LUCKAGENT_LEAD_PROGRESS_REFRESH_MS` 调。
+- 成员会话上一轮上下文达到 60k 换新会话，用 `LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS` 调，`0` 关闭；对所有团队生效。
+
+规则和实测数据见[设计笔记 X](design-notes.md)。
 
 ## 旧配置与 CLI 安装
 

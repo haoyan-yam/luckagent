@@ -146,6 +146,14 @@ sudo chown -R "$(whoami)" ~/.npm
 
 多半是 bot 的工作目录路径含 `.`、空格、`_`、`~` 或中文。Claude Code 会把这些字符都换成 `-` 来命名会话目录，v0.7.17 之前桥接只换了 `/`，于是盯着一个不存在的会话文件。`luckagent update` 升级到 v0.7.17 及以后即可，无需迁移数据。
 
+**PTY 后端（本机 Claude 登录）的 bot 每轮都回空**：如果 pm2 是在某个 Claude Code 会话里启动的（比如在 Claude Code 里跑过 `pm2 start` / `luckagent start`），桥接进程会一直带着那个会话的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_CHILD_*` 等环境变量，之后 `restart` 也会沿用。v0.7.39 之前，PTY 起的 `claude` 会因此把自己当成那个（早已结束的）会话的子会话，不在 `~/.claude/projects/<工作目录>/` 写会话文件，桥接读不到回复。确认方法：
+
+```bash
+pm2 env 0 | grep -E '^CLAUDE_CODE_(SESSION_ID|CHILD)'   # 有输出就是这个原因
+```
+
+`luckagent update` 升级到 v0.7.39 及以后即可。想顺手清掉残留变量，在普通终端（不要在 Claude Code 里）执行 `pm2 restart luckagent-bridge --update-env`。走 SDK 后端的 bot（DeepSeek 等）不受影响。
+
 ## 生图失败 / bot 说没有生图能力
 
 ```bash
