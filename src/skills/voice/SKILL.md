@@ -14,13 +14,13 @@ Generate MP3 audio from text using the `luckagent voice tts` CLI.
 luckagent voice tts "Hello, this is a test"
 
 # Generate and play immediately
-luckagent voice tts "Hello" --play
+luckagent voice tts --play "Hello"
 
 # Save to specific file
-luckagent voice tts "Hello" -o greeting.mp3
+luckagent voice tts -o greeting.mp3 "Hello"
 
 # Override provider and voice
-luckagent voice tts "Hello" --provider doubao --voice zh_female_wanqudashu_moon_bigtts
+luckagent voice tts --provider doubao --voice zh_female_wanqudashu_moon_bigtts "Hello"
 
 # Pipe text (useful for long content)
 echo "Long text here" | luckagent voice tts
@@ -58,10 +58,8 @@ echo "Long text" | luckagent voice tts -o output.mp3
 
 ### Guidelines
 
-- For short text (greetings, alerts), use inline: `luckagent voice tts "text"`
+- Put CLI options before the text. For a bot reply, use `luckagent voice tts -o "$output_file" "text"` with an absolute path in the current chat delivery directory.
 - For longer text, pipe through stdin: `echo "..." | luckagent voice tts`
 - The output file is MP3 format
 - Use `--play` only when the user explicitly wants to hear the audio (it blocks until playback completes)
 - When saving files for the user, use `-o` with a descriptive filename
-- To send the audio to the user in Feishu, copy the file to the outputs directory:
-  `cp /tmp/luckagent-voice-xxx.mp3 /tmp/luckagent-outputs/<chatId>/`
