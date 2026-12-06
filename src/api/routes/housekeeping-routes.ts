@@ -32,6 +32,10 @@ export const handleHousekeepingRoutes: RouteHandler = async (ctx, req, res, meth
       current: svc.getCurrent(),
       disk,
       archive: archiveTargetStatus(config.archiveRoot),
+      /** Each disk a pressure rule lives on, with its usage now. */
+      pressure: svc.pressureStatus(),
+      /** A likely migration / restore that made many old files look new; null when none. */
+      bulkChange: svc.getBulkChange(),
       /** Running bots that can send the alert notice. */
       bots: ctx.registry?.listRegistered?.().map((b) => b.name) ?? [],
     });
@@ -76,6 +80,27 @@ export const handleHousekeepingRoutes: RouteHandler = async (ctx, req, res, meth
     try {
       const results = await svc.restore(runId, paths);
       jsonResponse(res, 200, { results, ok: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length });
+    } catch (e) {
+      jsonResponse(res, 409, { error: (e as Error).message });
+    }
+    return true;
+  }
+
+  // POST /bulk-change {from, to, action: 'rebase' | 'dismiss'} — the user's ruling on a detected migration
+  if (method === 'POST' && p === `${BASE}/bulk-change`) {
+    const body = await parseJsonBody(req);
+    const from = Number(body.from);
+    const to = Number(body.to);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from > to || (body.action !== 'rebase' && body.action !== 'dismiss')) {
+      jsonResponse(res, 400, { error: '参数无效' });
+      return true;
+    }
+    try {
+      if (body.action === 'rebase') jsonResponse(res, 200, { rebased: svc.rebaseBulk(from, to) });
+      else {
+        svc.dismissBulk(from, to);
+        jsonResponse(res, 200, { dismissed: true });
+      }
     } catch (e) {
       jsonResponse(res, 409, { error: (e as Error).message });
     }

@@ -13,6 +13,13 @@ import { isValidCron } from '../scheduler/cron-utils.js';
 export type RuleKind = 'files' | 'extracted-zip' | 'codex-exec-sessions';
 /** archive = copy to archiveRoot, verify SHA-1, then delete local; trash = move to ~/.Trash */
 export type RuleAction = 'archive' | 'trash';
+/**
+ * always = every run processes everything that matches;
+ * pressure = only when the rule's disk is fuller than pressure.startUsedPct, oldest first,
+ * until it is back down to pressure.stopUsedPct. Archive rules only — trash frees nothing
+ * until the Trash is emptied.
+ */
+export type RuleTrigger = 'always' | 'pressure';
 
 export interface HousekeepingRule {
   id: string;
@@ -28,6 +35,7 @@ export interface HousekeepingRule {
   /** Only files at least this big (MB). 0 = any size. */
   minSizeMB: number;
   action: RuleAction;
+  trigger: RuleTrigger;
   /**
    * Never archive the newest file of a series — same folder, same name once the
    * digits are ignored (`_arc_master_0831_1108.pkl` ~ `_arc_master_0831_1101.pkl`).
@@ -55,8 +63,16 @@ export interface AlertConfig {
   minFreeGB: number;
 }
 
+/** Disk-usage watermarks (percent of the volume in use) for `pressure` rules. */
+export interface PressureConfig {
+  startUsedPct: number;
+  stopUsedPct: number;
+}
+
 export interface HousekeepingConfig {
+  /** enabled is the master switch for every automatic run: cron and pressure-triggered. */
   schedule: { enabled: boolean; cron: string };
+  pressure: PressureConfig;
   /** Where `archive` rules copy to, e.g. /Volumes/NAS/luckagent-archive. Empty = archive rules are skipped. */
   archiveRoot: string;
   rules: HousekeepingRule[];
@@ -69,6 +85,11 @@ export function defaultAlert(): AlertConfig {
 
 export const RULE_KINDS: RuleKind[] = ['files', 'extracted-zip', 'codex-exec-sessions'];
 export const RULE_ACTIONS: RuleAction[] = ['archive', 'trash'];
+export const RULE_TRIGGERS: RuleTrigger[] = ['always', 'pressure'];
+
+export function defaultPressure(): PressureConfig {
+  return { startUsedPct: 80, stopUsedPct: 70 };
+}
 const FONT_GLOBS = ['**/*.{ttf,otf,ttc}'];
 /** Bulky, regenerable-or-superseded file types in work/: images, documents, audio/video. */
 const WORK_MEDIA_EXTS = [
@@ -92,6 +113,7 @@ export function defaultConfig(): HousekeepingConfig {
   return {
     schedule: { enabled: false, cron: '0 3 * * *' },
     archiveRoot: '',
+    pressure: defaultPressure(),
     alert: defaultAlert(),
     rules: [
       {
@@ -105,6 +127,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 7,
         minSizeMB: 0,
         action: 'archive',
+        trigger: 'pressure',
         keepLatestPerSeries: true,
       },
       {
@@ -118,6 +141,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 30,
         minSizeMB: 1,
         action: 'archive',
+        trigger: 'pressure',
       },
       {
         // 和 inputs / outputs 同一套条件；只挑大文件类型，脚本、字体、配置、表格等一律不碰
@@ -132,6 +156,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 60,
         minSizeMB: 1,
         action: 'archive',
+        trigger: 'pressure',
       },
       {
         id: 'extracted-zip',
@@ -144,6 +169,7 @@ export function defaultConfig(): HousekeepingConfig {
         minAgeDays: 3,
         minSizeMB: 0,
         action: 'trash',
+        trigger: 'always',
       },
     ],
   };
@@ -223,6 +249,9 @@ export function validateConfig(
     if (!Number.isFinite(minAgeDays) || minAgeDays < 1) return { ok: false, error: `「${name}」最少要 1 天没改过` };
     const minSizeMB = Number(r.minSizeMB ?? 0);
     if (!Number.isFinite(minSizeMB) || minSizeMB < 0) return { ok: false, error: `「${name}」最小体积无效` };
+    // Missing = an older config: archive rules move to pressure mode, which only ever archives less.
+    const trigger: RuleTrigger = RULE_TRIGGERS.includes(r.trigger as RuleTrigger) ? (r.trigger as RuleTrigger) : action === 'archive' ? 'pressure' : 'always';
+    if (trigger === 'pressure' && action !== 'archive') return { ok: false, error: `「${name}」移到废纸篓不会腾出空间，只能设为每次都执行` };
     let id = typeof r.id === 'string' && /^[\w-]{1,64}$/.test(r.id) ? r.id : randomUUID().slice(0, 8);
     while (ids.has(id)) id = randomUUID().slice(0, 8);
     ids.add(id);
@@ -237,6 +266,7 @@ export function validateConfig(
       minAgeDays,
       minSizeMB,
       action,
+      trigger,
       keepLatestPerSeries: r.keepLatestPerSeries === true,
     });
   }
@@ -262,5 +292,16 @@ export function validateConfig(
   if (alert.enabled && (!alert.bot || !recipients.length)) {
     return { ok: false, error: '开启提醒需要选择发送的机器人，并至少选一个接收人或群' };
   }
-  return { ok: true, config: { schedule: { enabled: sched.enabled === true, cron }, archiveRoot, rules, alert } };
+  const pr = (o.pressure ?? {}) as Record<string, unknown>;
+  const pressure: PressureConfig = {
+    startUsedPct: pr.startUsedPct == null ? defaultPressure().startUsedPct : Number(pr.startUsedPct),
+    stopUsedPct: pr.stopUsedPct == null ? defaultPressure().stopUsedPct : Number(pr.stopUsedPct),
+  };
+  if (!Number.isFinite(pressure.startUsedPct) || pressure.startUsedPct < 50 || pressure.startUsedPct > 98) {
+    return { ok: false, error: '开始归档的磁盘用量要在 50% 到 98% 之间' };
+  }
+  if (!Number.isFinite(pressure.stopUsedPct) || pressure.stopUsedPct < 10 || pressure.stopUsedPct > pressure.startUsedPct - 5) {
+    return { ok: false, error: '停止归档的用量要在 10% 以上，并且比开始线至少低 5 个百分点' };
+  }
+  return { ok: true, config: { schedule: { enabled: sched.enabled === true, cron }, archiveRoot, pressure, rules, alert } };
 }

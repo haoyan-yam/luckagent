@@ -31,7 +31,9 @@ import MemberPicker from '../components/MemberPicker';
 
 type RuleKind = 'files' | 'extracted-zip' | 'codex-exec-sessions';
 type RuleAction = 'archive' | 'trash';
-type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored';
+type RuleTrigger = 'always' | 'pressure';
+type RunTrigger = 'manual' | 'schedule' | 'pressure';
+type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored' | 'deferred';
 
 interface Rule {
   id: string;
@@ -44,6 +46,7 @@ interface Rule {
   minAgeDays: number;
   minSizeMB: number;
   action: RuleAction;
+  trigger: RuleTrigger;
   keepLatestPerSeries?: boolean;
 }
 
@@ -60,8 +63,36 @@ interface AlertConfig {
   minFreeGB: number;
 }
 
+interface PressureConfig {
+  startUsedPct: number;
+  stopUsedPct: number;
+}
+
+interface PressureStat {
+  root: string;
+  ruleIds: string[];
+  totalBytes: number;
+  usedBefore: number;
+  usedAfter?: number;
+  startUsedPct: number;
+  stopUsedPct: number;
+  triggered: boolean;
+  needBytes: number;
+  candidates: number;
+  candidateBytes: number;
+  doneBytes: number;
+}
+
+interface BulkChange {
+  from: number;
+  to: number;
+  files: number;
+  total: number;
+}
+
 interface Config {
   schedule: { enabled: boolean; cron: string };
+  pressure: PressureConfig;
   archiveRoot: string;
   rules: Rule[];
   alert?: AlertConfig;
@@ -71,6 +102,7 @@ interface RuleSummary {
   id: string;
   name: string;
   action: RuleAction;
+  trigger?: RuleTrigger;
   matched: number;
   matchedBytes: number;
   done: number;
@@ -79,19 +111,22 @@ interface RuleSummary {
   errors: number;
   protected?: number;
   protectedBytes?: number;
+  deferred?: number;
+  deferredBytes?: number;
   skippedReason?: string;
 }
 
 interface RunSummary {
   id: string;
-  trigger: 'manual' | 'schedule';
+  trigger: RunTrigger;
   dryRun: boolean;
   status: 'running' | 'done' | 'failed' | 'cancelled';
   startedAt: number;
   finishedAt?: number;
   phase?: string;
   rules: RuleSummary[];
-  totals: { matched: number; matchedBytes: number; done: number; doneBytes: number; skipped: number; errors: number; protected?: number; protectedBytes?: number };
+  totals: { matched: number; matchedBytes: number; done: number; doneBytes: number; skipped: number; errors: number; protected?: number; protectedBytes?: number; deferred?: number; deferredBytes?: number };
+  pressure?: PressureStat[];
   freeBefore?: number;
   freeAfter?: number;
   archiveRoot?: string;
@@ -118,6 +153,8 @@ interface Status {
   current: RunSummary | null;
   disk: { totalBytes: number; freeBytes: number } | null;
   archive: { ok: boolean; root: string; reason?: string; freeBytes?: number };
+  pressure?: PressureStat[];
+  bulkChange?: BulkChange | null;
   bots: string[];
 }
 
@@ -141,7 +178,21 @@ const ENTRY_STATUS: Record<EntryStatus, { label: string; color: string }> = {
   error: { label: '出错', color: 'red' },
   protected: { label: '受保护', color: 'gold' },
   restored: { label: '已恢复', color: 'purple' },
+  deferred: { label: '暂不归档', color: 'default' },
 };
+
+const TRIGGER_LABEL: Record<RunTrigger, string> = { manual: '手动', schedule: '定时', pressure: '磁盘紧张' };
+
+const pctOf = (used: number, total: number) => (total > 0 ? Math.round((used / total) * 100) : 0);
+
+const triggerTag = (r: Rule, p?: PressureConfig) =>
+  r.trigger === 'pressure' ? (
+    <Tag color="gold" title={p ? `磁盘用量超过 ${p.startUsedPct}% 时，从最旧的开始归档，降到 ${p.stopUsedPct}% 停` : undefined}>
+      磁盘紧张才执行
+    </Tag>
+  ) : (
+    <Tag>每次都执行</Tag>
+  );
 
 function fmtBytes(n?: number | null): string {
   if (n == null || !Number.isFinite(n)) return '—';
@@ -189,10 +240,18 @@ export default function HousekeepingPage() {
   const running = !!data?.current;
 
   useEffect(() => {
-    if (cfg) settingsForm.setFieldsValue({ archiveRoot: cfg.archiveRoot, cron: cfg.schedule.cron, enabled: cfg.schedule.enabled });
+    if (cfg) {
+      settingsForm.setFieldsValue({
+        archiveRoot: cfg.archiveRoot,
+        cron: cfg.schedule.cron,
+        enabled: cfg.schedule.enabled,
+        startUsedPct: cfg.pressure?.startUsedPct ?? 80,
+        stopUsedPct: cfg.pressure?.stopUsedPct ?? 70,
+      });
+    }
     // only when the server config changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(cfg?.schedule), cfg?.archiveRoot]);
+  }, [JSON.stringify(cfg?.schedule), JSON.stringify(cfg?.pressure), cfg?.archiveRoot]);
 
   const saveConfig = async (next: Config, ok = '已保存') => {
     setSaving(true);
@@ -220,17 +279,38 @@ export default function HousekeepingPage() {
     }
   };
 
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const ruleOnBulk = async (action: 'rebase' | 'dismiss') => {
+    const b = data?.bulkChange;
+    if (!b) return;
+    setBulkBusy(true);
+    try {
+      const r = await api.post<{ rebased?: number }>('/admin/api/housekeeping/bulk-change', { from: b.from, to: b.to, action });
+      message.success(action === 'rebase' ? `已按修改时间重新起算 ${r.rebased ?? 0} 个文件` : '已忽略');
+      await refresh();
+    } catch (err: any) {
+      message.error(err?.message || '操作失败');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const onSaveSettings = async () => {
     if (!cfg) return;
     const v = await settingsForm.validateFields();
-    await saveConfig({ ...cfg, archiveRoot: (v.archiveRoot || '').trim(), schedule: { enabled: !!v.enabled, cron: v.cron.trim() } });
+    await saveConfig({
+      ...cfg,
+      archiveRoot: (v.archiveRoot || '').trim(),
+      schedule: { enabled: !!v.enabled, cron: v.cron.trim() },
+      pressure: { startUsedPct: v.startUsedPct, stopUsedPct: v.stopUsedPct },
+    });
   };
 
   const openEditor = (r: Rule | 'new') => {
     setEditing(r);
     ruleForm.setFieldsValue(
       r === 'new'
-        ? { name: '', enabled: true, kind: 'files', root: '~/projects', include: '', exclude: '', minAgeDays: 30, minSizeMB: 0, action: 'archive', keepLatestPerSeries: false }
+        ? { name: '', enabled: true, kind: 'files', root: '~/projects', include: '', exclude: '', minAgeDays: 30, minSizeMB: 0, action: 'archive', trigger: 'pressure', keepLatestPerSeries: false }
         : { ...r, include: r.include.join('\n'), exclude: r.exclude.join('\n') },
     );
   };
@@ -250,6 +330,7 @@ export default function HousekeepingPage() {
       minAgeDays: v.minAgeDays,
       minSizeMB: v.minSizeMB ?? 0,
       action: v.action,
+      trigger: v.action === 'archive' ? v.trigger : 'always',
       keepLatestPerSeries: !!v.keepLatestPerSeries,
     };
     const rules = editing === 'new' ? [...cfg.rules, rule] : cfg.rules.map((r) => (r.id === rule.id ? rule : r));
@@ -304,7 +385,16 @@ export default function HousekeepingPage() {
         </span>
       ),
     },
-    { title: '处理', key: 'action', render: (_: unknown, r: Rule) => actionTag(r.action) },
+    {
+      title: '处理',
+      key: 'action',
+      render: (_: unknown, r: Rule) => (
+        <Space size={4} wrap>
+          {actionTag(r.action)}
+          {triggerTag(r, cfg?.pressure)}
+        </Space>
+      ),
+    },
     {
       title: '操作',
       key: 'ops',
@@ -342,7 +432,7 @@ export default function HousekeepingPage() {
         <Space size={4}>
           {r.dryRun ? <Tag>预览</Tag> : <Tag color="geekblue">执行</Tag>}
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {r.trigger === 'schedule' ? '定时' : '手动'}
+            {TRIGGER_LABEL[r.trigger] ?? r.trigger}
           </Typography.Text>
         </Space>
       ),
@@ -364,7 +454,17 @@ export default function HousekeepingPage() {
     {
       title: '命中',
       key: 'matched',
-      render: (_: unknown, r: RunSummary) => `${r.totals.matched} 个 · ${fmtBytes(r.totals.matchedBytes)}`,
+      render: (_: unknown, r: RunSummary) => (
+        <span>
+          {r.totals.matched} 个 · {fmtBytes(r.totals.matchedBytes)}
+          {!!r.totals.deferred && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }} title="符合条件，但磁盘还不紧张，这次不归档">
+              {' '}
+              另 {r.totals.deferred} 个暂不归档
+            </Typography.Text>
+          )}
+        </span>
+      ),
     },
     {
       title: '已处理',
@@ -422,7 +522,7 @@ export default function HousekeepingPage() {
                 </Button>
                 <Popconfirm
                   title="按已启用的规则立即执行？"
-                  description="归档会先复制到硬盘并校验，再删本机文件；其余移到废纸篓"
+                  description="「磁盘紧张才执行」的归档规则只在磁盘用量超过开始线时归档；归档会先复制到硬盘并校验，再删本机文件"
                   onConfirm={() => startRun(false)}
                 >
                   <Button type="primary" icon={<PlayCircleOutlined />}>
@@ -443,8 +543,34 @@ export default function HousekeepingPage() {
             description={`已命中 ${cur.totals.matched} 个（${fmtBytes(cur.totals.matchedBytes)}）${cur.dryRun ? '' : `，已处理 ${cur.totals.done} 个（${fmtBytes(cur.totals.doneBytes)}）`}`}
           />
         )}
+        {data?.bulkChange && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message="检测到大批文件同时「到本机」，可能是整机迁移或从备份恢复"
+            description={
+              <div>
+                <div>
+                  {fmt(data.bulkChange.from, 'MM-DD HH:mm')} – {fmt(data.bulkChange.to, 'MM-DD HH:mm')} 之间有 {data.bulkChange.files} 个文件（共记录{' '}
+                  {data.bulkChange.total} 个）第一次出现在本机，但它们的修改时间都早得多。如果这是迁移或恢复，这些文件的天数会被重新计算，要等很久才会被归档。
+                </div>
+                <Space style={{ marginTop: 8 }}>
+                  <Popconfirm title="这些文件改按修改时间计算天数？" onConfirm={() => ruleOnBulk('rebase')} disabled={running}>
+                    <Button size="small" type="primary" loading={bulkBusy} disabled={running}>
+                      是迁移 / 恢复，按修改时间算
+                    </Button>
+                  </Popconfirm>
+                  <Button size="small" loading={bulkBusy} disabled={running} onClick={() => ruleOnBulk('dismiss')}>
+                    不是，这些文件确实是那时拿到的
+                  </Button>
+                </Space>
+              </div>
+            }
+          />
+        )}
         <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-          以下文件不会被处理，执行记录里标为「受保护」并写明原因：各 bot 记忆、CLAUDE.md、项目技能里提到的文件（长期规范类记忆和技能提到的目录整个保留）；近 60 天改过的脚本里用到的文件；勾选了「每个系列保留最新一版」的规则里，同一系列最新的那一版。文件的「天数」按最后一次修改或到本机的时间算，刚解压、刚拷来的素材不会被当成旧文件。
+          以下文件不会被处理，执行记录里标为「受保护」并写明原因：各 bot 记忆、CLAUDE.md、项目技能里提到的文件（长期规范类记忆和技能提到的目录整个保留）；近 60 天改过的脚本里用到的文件；勾选了「每个系列保留最新一版」的规则里，同一系列最新的那一版。文件的「天数」按最后一次修改或第一次出现在本机的时间算（较晚的那个），刚解压、刚拷来的素材不会被当成旧文件；整机迁移、从备份恢复不会让文件重新计时。「磁盘紧张才执行」的归档规则平时只扫描不归档，磁盘用量超过开始线时（定时执行时，或每小时检查发现时）从最旧的文件开始归档，降到停止线为止。
         </Typography.Paragraph>
         <Descriptions column={{ xs: 1, md: 2 }} size="small" bordered>
           <Descriptions.Item label="本机磁盘">
@@ -471,17 +597,47 @@ export default function HousekeepingPage() {
               </span>
             )}
           </Descriptions.Item>
+          {(data?.pressure ?? []).map((v) => {
+            const used = pctOf(v.usedBefore, v.totalBytes);
+            return (
+              <Descriptions.Item key={v.root} label={`按需归档 · ${v.root}`} span={2}>
+                <Space wrap>
+                  {v.triggered ? <Tag color="red">已超过开始线</Tag> : <Tag color="green">未触发</Tag>}
+                  <span>
+                    所在磁盘用量 {used}%，超过 {v.startUsedPct}% 开始归档，降到 {v.stopUsedPct}% 停
+                  </span>
+                  {!cfg?.schedule.enabled && <Typography.Text type="warning">自动执行未开启，超过也不会自动归档</Typography.Text>}
+                </Space>
+              </Descriptions.Item>
+            );
+          })}
         </Descriptions>
 
         <Form form={settingsForm} layout="inline" style={{ marginTop: 16, rowGap: 8 }}>
           <Form.Item name="archiveRoot" label="归档目录" style={{ minWidth: 360 }}>
             <Input placeholder="/Volumes/NAS/luckagent-archive" />
           </Form.Item>
-          <Form.Item name="enabled" label="定时执行" valuePropName="checked">
+          <Form.Item name="enabled" label="自动执行" valuePropName="checked" tooltip="总开关：按 cron 定时执行，以及每小时检查到磁盘用量超过开始线时自动执行">
             <Switch />
           </Form.Item>
           <Form.Item name="cron" label="cron" rules={[{ required: true, message: '必填' }]} tooltip="分 时 日 月 周，例如 0 3 * * * 表示每天凌晨 3 点">
             <Input style={{ width: 140 }} />
+          </Form.Item>
+          <Form.Item
+            name="startUsedPct"
+            label="开始归档"
+            rules={[{ required: true, message: '必填' }]}
+            tooltip="「磁盘紧张才执行」的归档规则：磁盘用量超过这个比例才开始归档"
+          >
+            <InputNumber min={50} max={98} addonAfter="%" style={{ width: 110 }} />
+          </Form.Item>
+          <Form.Item
+            name="stopUsedPct"
+            label="降到"
+            rules={[{ required: true, message: '必填' }]}
+            tooltip="归档到磁盘用量降到这个比例就停，比开始线至少低 5 个百分点，免得刚停又触发"
+          >
+            <InputNumber min={10} max={93} addonAfter="%" style={{ width: 110 }} />
           </Form.Item>
           <Form.Item>
             <Button onClick={onSaveSettings} loading={saving}>
@@ -490,7 +646,7 @@ export default function HousekeepingPage() {
           </Form.Item>
           <Form.Item>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {cfg?.schedule.enabled && data?.nextRunAt ? `下次执行 ${fmt(data.nextRunAt, 'MM-DD HH:mm')}` : '定时未开启'}
+              {cfg?.schedule.enabled && data?.nextRunAt ? `下次定时执行 ${fmt(data.nextRunAt, 'MM-DD HH:mm')}` : '自动执行未开启'}
             </Typography.Text>
           </Form.Item>
         </Form>
@@ -549,6 +705,28 @@ export default function HousekeepingPage() {
               <Switch />
             </Form.Item>
           </Space>
+          <Form.Item noStyle shouldUpdate={(a, b) => a.action !== b.action}>
+            {() =>
+              ruleForm.getFieldValue('action') === 'archive' ? (
+                <Form.Item
+                  name="trigger"
+                  label="什么时候执行"
+                  tooltip="磁盘紧张才执行：平时只扫描，磁盘用量超过开始线时，和同一块盘上的其他这类规则一起从最旧的文件开始归档，降到停止线为止"
+                >
+                  <Radio.Group
+                    options={[
+                      { value: 'pressure', label: `磁盘紧张才执行（超过 ${cfg?.pressure?.startUsedPct ?? 80}%）` },
+                      { value: 'always', label: '每次都执行' },
+                    ]}
+                  />
+                </Form.Item>
+              ) : (
+                <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
+                  移到废纸篓的规则每次都执行（废纸篓清空前不腾出空间，不能按磁盘用量触发）。
+                </Typography.Paragraph>
+              )
+            }
+          </Form.Item>
           <Form.Item noStyle shouldUpdate={(a, b) => a.kind !== b.kind}>
             {() => (
               <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
@@ -655,7 +833,7 @@ function RunDrawer({ runId, onClose }: { runId: string | null; onClose: () => vo
           {run.status === 'running' && <Alert type="info" showIcon message={run.phase || '进行中'} />}
           <Descriptions size="small" column={{ xs: 1, md: 3 }} bordered>
             <Descriptions.Item label="状态">{runStatusTag(run)}</Descriptions.Item>
-            <Descriptions.Item label="触发">{run.trigger === 'schedule' ? '定时' : '手动'}</Descriptions.Item>
+            <Descriptions.Item label="触发">{TRIGGER_LABEL[run.trigger] ?? run.trigger}</Descriptions.Item>
             <Descriptions.Item label="用时">{fmtDuration((run.finishedAt ?? Date.now()) - run.startedAt)}</Descriptions.Item>
             {!run.dryRun && (
               <Descriptions.Item label="可用空间">
@@ -665,6 +843,19 @@ function RunDrawer({ runId, onClose }: { runId: string | null; onClose: () => vo
             {run.archiveRoot && <Descriptions.Item label="归档到">{run.archiveRoot}</Descriptions.Item>}
             {run.trashDir && <Descriptions.Item label="废纸篓">{run.trashDir.replace(/^.*\/\.Trash\//, '废纸篓/')}</Descriptions.Item>}
           </Descriptions>
+          {(run.pressure ?? []).map((v) => (
+            <Alert
+              key={v.root}
+              type={v.triggered ? 'warning' : 'info'}
+              showIcon
+              message={`按需归档 · ${v.root}：磁盘用量 ${pctOf(v.usedBefore, v.totalBytes)}%${v.triggered ? `，超过 ${v.startUsedPct}%` : `，未到 ${v.startUsedPct}%`}`}
+              description={
+                v.triggered
+                  ? `需要腾出 ${fmtBytes(v.needBytes)} 才能降到 ${v.stopUsedPct}%；候选 ${v.candidates} 个（${fmtBytes(v.candidateBytes)}），${run.dryRun ? '计划' : '已'}归档 ${fmtBytes(v.doneBytes)}${v.usedAfter != null && !run.dryRun ? `，现在用量 ${pctOf(v.usedAfter, v.totalBytes)}%` : ''}`
+                  : `这次不归档。符合条件的候选 ${v.candidates} 个（${fmtBytes(v.candidateBytes)}），磁盘紧张时会从最旧的开始处理${v.candidates ? `，全部归档可降到约 ${pctOf(v.usedBefore - v.candidateBytes, v.totalBytes)}%` : ''}`
+              }
+            />
+          ))}
 
           <Table
             rowKey="id"
@@ -688,6 +879,7 @@ function RunDrawer({ runId, onClose }: { runId: string | null; onClose: () => vo
                     {r.skippedReason && <Typography.Text type="warning">{r.skippedReason}</Typography.Text>}
                     {r.skipped > 0 && ` 跳过 ${r.skipped}`}
                     {!!r.protected && <Typography.Text type="secondary"> 记忆保护 {r.protected} 个（{fmtBytes(r.protectedBytes)}）</Typography.Text>}
+                    {!!r.deferred && <Typography.Text type="secondary"> 暂不归档 {r.deferred} 个（{fmtBytes(r.deferredBytes)}）</Typography.Text>}
                     {r.errors > 0 && <Typography.Text type="danger"> 出错 {r.errors}</Typography.Text>}
                   </span>
                 ),

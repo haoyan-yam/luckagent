@@ -13,12 +13,17 @@ export interface Candidate {
   size: number;
   mtimeMs: number;
   /**
-   * When the file last changed on this machine: max(mtime, ctime). Unzip and
-   * `cp -p` keep an old mtime, so material that arrived today can look months
-   * old; ctime moves on arrival, rename, chmod or being opened — "age" uses this.
+   * What "age" is measured from: max(mtime, when the file first showed up here).
+   * Unzip and `cp -p` keep an old mtime, so material that arrived today can look
+   * months old; arrival comes from the first-seen ledger (see ledger.ts), or
+   * ctime for a file the ledger hasn't recorded.
    */
   touchedMs: number;
 }
+
+/** Age basis of a file; the default is the ledger-less max(mtime, ctime). */
+export type AgeBasis = (abs: string, st: fs.Stats) => number;
+export const ctimeBasis: AgeBasis = (_abs, st) => Math.max(st.mtimeMs, st.ctimeMs);
 
 const DAY = 86_400_000;
 
@@ -48,7 +53,12 @@ export function ruleRoot(rule: HousekeepingRule): string {
 }
 
 /** Files that pass the rule's glob / age / size filter (before kind-specific checks). */
-export async function listMatches(rule: HousekeepingRule, now = Date.now(), shouldStop?: () => boolean): Promise<Candidate[]> {
+export async function listMatches(
+  rule: HousekeepingRule,
+  now = Date.now(),
+  shouldStop?: () => boolean,
+  basis: AgeBasis = ctimeBasis,
+): Promise<Candidate[]> {
   const root = ruleRoot(rule);
   const inc = compileGlobs(rule.include);
   const exc = compileGlobs(rule.exclude);
@@ -64,8 +74,9 @@ export async function listMatches(rule: HousekeepingRule, now = Date.now(), shou
     } catch {
       continue;
     }
-    const touchedMs = Math.max(st.mtimeMs, st.ctimeMs);
-    if (!st.isFile() || touchedMs >= cutoff || st.size < minBytes) continue;
+    if (!st.isFile() || st.size < minBytes) continue;
+    const touchedMs = basis(f.abs, st);
+    if (touchedMs >= cutoff) continue;
     out.push({ abs: f.abs, rel: f.rel, size: st.size, mtimeMs: st.mtimeMs, touchedMs });
   }
   return out;

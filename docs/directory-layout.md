@@ -107,13 +107,14 @@ Luckagent 涉及四类目录：安装目录、每个 bot 的工作目录、两�
 
 ## 清理归档（磁盘维护）
 
-管理台「清理归档」按规则把长期没动的大文件移出本机：归档类规则先复制到 NAS 硬盘、校验 SHA-1 一致后才删本机副本；「已解压的 zip」移到废纸篓。默认规则、保护范围（记忆 / CLAUDE.md / 项目技能 / 活跃脚本引用的文件、系列最新一版）和找回方式见 bot 共用规范 `src/workspace/PROJECTS-CLAUDE.md` 的「旧文件会被自动归档」一节。相关文件：
+管理台「清理归档」按规则把长期没动的大文件移出本机（归档规则默认磁盘用量超过 80% 才执行，从最旧的开始，降到 70% 停）：归档类规则先复制到 NAS 硬盘、校验 SHA-1 一致后才删本机副本；「已解压的 zip」移到废纸篓。默认规则、保护范围（记忆 / CLAUDE.md / 项目技能 / 活跃脚本引用的文件、系列最新一版）和找回方式见 bot 共用规范 `src/workspace/PROJECTS-CLAUDE.md` 的「旧文件会被自动归档」一节。相关文件：
 
 | 文件 | 内容 |
 | --- | --- |
 | `~/.luckagent/housekeeping/config.json` | 规则、定时、归档目录、异常提醒（管理台保存） |
 | `~/.luckagent/housekeeping/runs/` | 执行记录（正式执行留最近 200 次，预览留 30 次） |
 | `~/.luckagent/housekeeping/归档总清单.tsv` | 本机累计归档清单：原路径 → 硬盘位置 + SHA-1 |
+| `~/.luckagent/housekeeping/first-seen.json` | 每个文件第一次出现在本机的时间（算「多久没动」用；迁移时随 `~/.luckagent` 一起带走） |
 | `<归档目录>/归档清单.tsv` | 硬盘上的同一份清单（不开本机也能查） |
 | `<工作目录>/inputs/.feishu-index.tsv` | 下载附件时记录的 message_id / file_key，可直接从飞书重新下载 |
 | `<工作目录>/outputs/.feishu-index.tsv` | 发群时记录、且 outputs 里有同名同大小留档的文件 |

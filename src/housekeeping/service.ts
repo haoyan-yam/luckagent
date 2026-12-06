@@ -5,18 +5,20 @@ import { randomUUID } from 'node:crypto';
 import type { Logger } from '../utils/logger.js';
 import { nextCronOccurrence } from '../scheduler/cron-utils.js';
 import { housekeepingDir, readConfig, rootProblem, writeConfig, type AlertConfig, type AlertRecipient, type HousekeepingConfig, type HousekeepingRule } from './config.js';
+import { SeenLedger, type BulkChange } from './ledger.js';
 import { archiveFile, archiveTargetStatus, diskUsage, restoreFile, trashBatchDir, trashFile, type ActionResult } from './actions.js';
 import { buildProtection, protectedReason } from './protect.js';
 import { checkExtractedZip, isCodexExecSession, listMatches, ProjectFileIndex, ruleRoot, type Candidate } from './scan.js';
 
-export type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored';
+/** deferred = would qualify, but a pressure rule's disk isn't full enough to need it (yet). */
+export type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored' | 'deferred';
 
 export interface RunEntry {
   ruleId: string;
   path: string;
   size: number;
   mtimeMs: number;
-  /** max(mtime, ctime) at scan time — what "age" is measured from. */
+  /** max(mtime, first seen on this machine) at scan time — what "age" is measured from. */
   touchedMs?: number;
   status: EntryStatus;
   dest?: string;
@@ -28,6 +30,7 @@ export interface RuleSummary {
   id: string;
   name: string;
   action: HousekeepingRule['action'];
+  trigger?: HousekeepingRule['trigger'];
   matched: number;
   matchedBytes: number;
   done: number;
@@ -37,20 +40,51 @@ export interface RuleSummary {
   /** Matched but kept: referenced by memory / skills / active scripts, or newest of a series. */
   protected?: number;
   protectedBytes?: number;
+  /** Pressure rules: qualified but not needed this time (disk not full enough). Real runs only count these. */
+  deferred?: number;
+  deferredBytes?: number;
   /** Why the whole rule didn't run (e.g. drive not connected). */
   skippedReason?: string;
 }
 
+/** One disk that pressure rules live on, as seen by a run. Bytes, not percent, so nothing is rounded twice. */
+export interface PressureStat {
+  /** Root of the first pressure rule on this disk (a readable name for it). */
+  root: string;
+  ruleIds: string[];
+  totalBytes: number;
+  usedBefore: number;
+  usedAfter?: number;
+  startUsedPct: number;
+  stopUsedPct: number;
+  triggered: boolean;
+  /** How much must go to get back down to stopUsedPct (0 when not triggered). */
+  needBytes: number;
+  candidates: number;
+  candidateBytes: number;
+  /** Archived (real run) or planned (preview). */
+  doneBytes: number;
+}
+
+export type RunTrigger = 'manual' | 'schedule' | 'pressure';
+
+interface PoolItem {
+  c: Candidate & { note?: string };
+  rule: HousekeepingRule;
+  sum: RuleSummary;
+}
+
 export interface RunSummary {
   id: string;
-  trigger: 'manual' | 'schedule';
+  trigger: RunTrigger;
   dryRun: boolean;
   status: 'running' | 'done' | 'failed' | 'cancelled';
   startedAt: number;
   finishedAt?: number;
   phase?: string;
   rules: RuleSummary[];
-  totals: { matched: number; matchedBytes: number; done: number; doneBytes: number; skipped: number; errors: number; protected?: number; protectedBytes?: number };
+  totals: { matched: number; matchedBytes: number; done: number; doneBytes: number; skipped: number; errors: number; protected?: number; protectedBytes?: number; deferred?: number; deferredBytes?: number };
+  pressure?: PressureStat[];
   freeBefore?: number;
   freeAfter?: number;
   archiveRoot?: string;
@@ -71,6 +105,8 @@ export interface ServiceOptions {
   /** Clock override (tests). */
   now?: () => number;
   notify?: Notifier;
+  /** Disk usage of the volume holding a path (tests). */
+  diskUsage?: (p: string) => { totalBytes: number; freeBytes: number };
 }
 
 const KEEP_RUNS = 200;
@@ -78,6 +114,8 @@ const KEEP_PREVIEWS = 30;
 const MAX_TIMEOUT = 2 ** 31 - 1;
 const DISK_CHECK_MS = 60 * 60 * 1000;
 const LOW_DISK_REPEAT_MS = 24 * 60 * 60 * 1000;
+/** A disk that is still over the line after a pressure run gets another try at most this often. */
+const PRESSURE_RETRY_MS = 6 * 60 * 60 * 1000;
 /** A handful of failures is noise (a file in use); more than this is worth a ping. */
 const ERROR_ALERT_THRESHOLD = 5;
 const GB = 1024 ** 3;
@@ -113,7 +151,7 @@ function summarize(r: RunRecord): RunSummary {
 }
 
 function recomputeTotals(r: RunSummary): void {
-  const t = { matched: 0, matchedBytes: 0, done: 0, doneBytes: 0, skipped: 0, errors: 0, protected: 0, protectedBytes: 0 };
+  const t = { matched: 0, matchedBytes: 0, done: 0, doneBytes: 0, skipped: 0, errors: 0, protected: 0, protectedBytes: 0, deferred: 0, deferredBytes: 0 };
   for (const s of r.rules) {
     t.matched += s.matched;
     t.matchedBytes += s.matchedBytes;
@@ -123,6 +161,8 @@ function recomputeTotals(r: RunSummary): void {
     t.errors += s.errors;
     t.protected += s.protected ?? 0;
     t.protectedBytes += s.protectedBytes ?? 0;
+    t.deferred += s.deferred ?? 0;
+    t.deferredBytes += s.deferredBytes ?? 0;
   }
   r.totals = t;
 }
@@ -137,6 +177,8 @@ export function seriesKey(abs: string): string {
 }
 
 const fmtGB = (b?: number) => (b == null ? '—' : `${(b / GB).toFixed(1)}G`);
+const pct = (used: number, total: number) => `${total > 0 ? Math.round((used / total) * 100) : 0}%`;
+const TRIGGER_LABEL: Record<RunTrigger, string> = { manual: '手动', schedule: '定时', pressure: '磁盘紧张自动' };
 
 export class HousekeepingService {
   private timer: NodeJS.Timeout | null = null;
@@ -146,6 +188,10 @@ export class HousekeepingService {
   private cancelRequested = false;
   private lastLowDiskAlertAt = 0;
   private lastLowArchiveAlertAt = 0;
+  private lastPressureRunAt = 0;
+  private seen: SeenLedger | null = null;
+  /** undefined = not computed since the last run. */
+  private bulkCache: BulkChange | null | undefined;
   private readonly now: () => number;
 
   constructor(
@@ -250,10 +296,11 @@ export class HousekeepingService {
   }
 
   /**
-   * Hourly: warn (each at most once a day) when the Mac's disk drops below the
+   * Hourly: start a pressure run if a disk is over its line (see checkPressure), and warn (each at most once a day) when the Mac's disk drops below the
    * alert threshold, or the archive drive below ARCHIVE_MIN_FREE_GB.
    */
   async checkDisk(): Promise<boolean> {
+    void this.checkPressure().catch((e) => this.logger?.warn({ err: (e as Error).message }, 'housekeeping: pressure run failed'));
     const cfg = readConfig();
     const { alert } = cfg;
     if (!alert.enabled) return false;
@@ -297,10 +344,16 @@ export class HousekeepingService {
     if (eperm) w.push('没有废纸篓权限：在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里给 node 授权');
     const lowDisk = run.freeAfter != null && run.freeAfter < cfg.alert.minFreeGB * GB;
     if (lowDisk) w.push(`清理后可用空间只有 ${fmtGB(run.freeAfter)}，低于提醒线 ${cfg.alert.minFreeGB}G`);
+    for (const v of run.pressure ?? []) {
+      const after = v.usedAfter ?? v.usedBefore - v.doneBytes;
+      if (v.triggered && after > (v.totalBytes * v.startUsedPct) / 100) {
+        w.push(`${v.root} 所在磁盘清理后用量仍有 ${pct(after, v.totalBytes)}，高于开始归档线 ${v.startUsedPct}%：能归档的旧文件不够，需要人工清理或调整规则`);
+      }
+    }
     if (!w.length) return;
     run.warnings = w;
     this.persist(run);
-    const head = `${run.trigger === 'schedule' ? '定时' : '手动'}清理 ${new Date(run.startedAt).toLocaleString('zh-CN', { hour12: false })}`;
+    const head = `${TRIGGER_LABEL[run.trigger]}清理 ${new Date(run.startedAt).toLocaleString('zh-CN', { hour12: false })}`;
     const body = `${w.map((x) => `• ${x}`).join('\n')}\n\n已处理 ${run.totals.done} 个（${fmtGB(run.totals.doneBytes)}），可用空间 ${fmtGB(run.freeBefore)} → ${fmtGB(run.freeAfter)}`;
     const sent = await this.notify(cfg.alert, `⚠️ 清理归档需要处理：${head}`, body);
     if (sent && lowDisk) this.lastLowDiskAlertAt = this.now();
@@ -386,7 +439,7 @@ export class HousekeepingService {
    * Start a run in the background and return its id. Throws if one is already running.
    * dryRun = scan only (预览): records what would be processed, touches nothing.
    */
-  startRun(opts: { trigger: 'manual' | 'schedule'; dryRun: boolean; ruleIds?: string[] }): string {
+  startRun(opts: { trigger: RunTrigger; dryRun: boolean; ruleIds?: string[] }): string {
     if (this.current) throw new Error('已有任务在执行');
     const id = this.newRun(opts);
     void this.execute(opts.ruleIds).catch(() => undefined);
@@ -394,13 +447,13 @@ export class HousekeepingService {
   }
 
   /** Run to completion (used by the scheduler and tests). */
-  async run(opts: { trigger: 'manual' | 'schedule'; dryRun: boolean; ruleIds?: string[] }): Promise<RunRecord> {
+  async run(opts: { trigger: RunTrigger; dryRun: boolean; ruleIds?: string[] }): Promise<RunRecord> {
     if (this.current) throw new Error('已有任务在执行');
     this.newRun(opts);
     return this.execute(opts.ruleIds);
   }
 
-  private newRun(opts: { trigger: 'manual' | 'schedule'; dryRun: boolean }): string {
+  private newRun(opts: { trigger: RunTrigger; dryRun: boolean }): string {
     const now = Date.now();
     const d = new Date(now);
     const pad = (n: number) => String(n).padStart(2, '0');
@@ -424,7 +477,8 @@ export class HousekeepingService {
   private async execute(ruleIds?: string[]): Promise<RunRecord> {
     const run = this.current!;
     const cfg = readConfig();
-    const rules = cfg.rules.filter((r) => (ruleIds?.length ? ruleIds.includes(r.id) : r.enabled));
+    const ruleIdsGiven = !!ruleIds?.length;
+    const rules = cfg.rules.filter((r) => (ruleIdsGiven ? ruleIds!.includes(r.id) : r.enabled));
     try {
       run.freeBefore = diskUsage().freeBytes;
     } catch {
@@ -448,12 +502,18 @@ export class HousekeepingService {
       return run;
     }
     const stop = () => this.cancelRequested;
+    const ledger = this.ledger();
+    const basis = (abs: string, st: fs.Stats) => ledger.observe(abs, st, this.now());
+    // Disk state is read once up front: whether a pressure rule archives at all is decided before scanning.
+    const volumes = this.pressureVolumes(cfg, rules);
+    const pools = new Map<PressureStat, PoolItem[]>();
+    run.pressure = [...volumes.values()];
     this.logger?.info({ runId: run.id, dryRun: run.dryRun, trigger: run.trigger, rules: rules.map((r) => r.id) }, 'housekeeping: run started');
 
     try {
       for (const rule of rules) {
         if (stop()) break;
-        const sum: RuleSummary = { id: rule.id, name: rule.name, action: rule.action, matched: 0, matchedBytes: 0, done: 0, doneBytes: 0, skipped: 0, errors: 0, protected: 0, protectedBytes: 0 };
+        const sum: RuleSummary = { id: rule.id, name: rule.name, action: rule.action, trigger: rule.trigger, matched: 0, matchedBytes: 0, done: 0, doneBytes: 0, skipped: 0, errors: 0, protected: 0, protectedBytes: 0, deferred: 0, deferredBytes: 0 };
         run.rules.push(sum);
         const problem = rootProblem(rule.root, cfg.archiveRoot);
         if (problem) {
@@ -464,15 +524,18 @@ export class HousekeepingService {
           sum.skippedReason = `目录不存在：${rule.root}`;
           continue;
         }
-        if (rule.action === 'archive' && !archive.ok) {
+        const vol = rule.trigger === 'pressure' ? volumes.get(this.volumeKey(ruleRoot(rule))) : undefined;
+        // A pressure rule whose disk isn't tight archives nothing, so a missing drive doesn't matter —
+        // it still scans, to keep first-seen times current.
+        if (rule.action === 'archive' && !archive.ok && !(vol && !vol.triggered)) {
           // 预览照样列出命中文件，只提示执行时会跳过
           sum.skippedReason = run.dryRun ? `执行时会跳过：${archive.reason}` : `没有归档：${archive.reason}`;
           if (!run.dryRun) continue;
         }
 
         run.phase = `扫描「${rule.name}」`;
-        const found = await this.filterByKind(rule, await listMatches(rule, this.now(), stop), zipIndex, run, stop);
-        const latest = rule.keepLatestPerSeries ? this.latestOfSeries(found) : new Set<string>();
+        const found = await this.filterByKind(rule, await listMatches(rule, this.now(), stop, basis), zipIndex, run, stop);
+        const latest = rule.keepLatestPerSeries ? this.latestOfSeries(found, ledger) : new Set<string>();
         const matches: typeof found = [];
         for (const c of found) {
           const why = protectedReason(protection, c.abs) ?? (latest.has(c.abs) ? '同一系列里最新的一版（下次还要接着用）' : null);
@@ -483,6 +546,14 @@ export class HousekeepingService {
           sum.protected!++;
           sum.protectedBytes! += c.size;
           run.entries.push({ ruleId: rule.id, path: c.abs, size: c.size, mtimeMs: c.mtimeMs, touchedMs: c.touchedMs, status: 'protected', note: why });
+        }
+        if (vol) {
+          // Archived later, together with every pressure rule on the same disk, oldest first.
+          let pool = pools.get(vol);
+          if (!pool) pools.set(vol, (pool = []));
+          for (const c of matches) pool.push({ c, rule, sum });
+          recomputeTotals(run);
+          continue;
         }
         const ruleEntries: RunEntry[] = matches.map((c) => ({
           ruleId: rule.id,
@@ -505,28 +576,16 @@ export class HousekeepingService {
           i++;
           run.phase = `${rule.action === 'archive' ? '归档' : '移到废纸篓'}「${rule.name}」 ${i}/${matches.length}`;
           const res: ActionResult = rule.action === 'archive' ? await archiveFile(c, cfg.archiveRoot) : await trashFile(c, batchDir);
-          const entry = ruleEntries[i - 1];
-          entry.status = res.status;
-          entry.note = res.note ?? entry.note;
-          if (res.status === 'archived' || res.status === 'trashed') {
-            entry.dest = res.dest;
-            if (res.status === 'archived') {
-              entry.sha1 = res.sha1;
-              this.appendArchiveManifest(cfg.archiveRoot, run.id, entry);
-            } else {
-              run.trashDir = batchDir;
-            }
-            sum.done++;
-            sum.doneBytes += c.size;
-          } else if (res.status === 'skipped') {
-            sum.skipped++;
-          } else {
-            sum.errors++;
-          }
-          recomputeTotals(run);
+          this.applyResult(run, sum, ruleEntries[i - 1], c, res, cfg, batchDir);
         }
         this.persist(run);
       }
+
+      for (const vol of volumes.values()) {
+        if (stop()) break;
+        await this.drainPressure(run, vol, pools.get(vol) ?? [], cfg, archive.ok, stop);
+      }
+      if (!stop() && !ruleIdsGiven) ledger.prune(this.now());
       run.status = this.cancelRequested ? 'cancelled' : 'done';
     } catch (e) {
       run.status = 'failed';
@@ -539,6 +598,22 @@ export class HousekeepingService {
       } catch {
         /* ignore */
       }
+      for (const v of run.pressure ?? []) {
+        try {
+          const u = this.usage(v.root);
+          v.usedAfter = u.totalBytes - u.freeBytes;
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        ledger.save();
+      } catch (e) {
+        this.logger?.warn({ err: (e as Error).message }, 'housekeeping: failed to save first-seen ledger');
+      }
+      this.bulkCache = undefined;
+      // A full real run already did what a pressure run would; don't start another right after it.
+      if (!run.dryRun && !ruleIdsGiven) this.lastPressureRunAt = this.now();
       recomputeTotals(run);
       this.persist(run);
       this.prune();
@@ -560,7 +635,7 @@ export class HousekeepingService {
    * normally — otherwise every task folder would pin its caches forever.
    * Newer siblings that didn't match (too young) count too.
    */
-  private latestOfSeries(cands: Candidate[]): Set<string> {
+  private latestOfSeries(cands: Candidate[], ledger: SeenLedger): Set<string> {
     const archivedSeries = archivedSeriesKeys();
     const newestByKey = new Map<string, number>();
     const countByKey = new Map<string, number>();
@@ -581,7 +656,7 @@ export class HousekeepingService {
           const st = fs.lstatSync(p);
           if (!st.isFile()) continue;
           const k = seriesKey(p);
-          const t = Math.max(st.mtimeMs, st.ctimeMs);
+          const t = ledger.peek(p, st);
           countByKey.set(k, (countByKey.get(k) ?? 0) + 1);
           if (t > (newestByKey.get(k) ?? -1)) newestByKey.set(k, t);
         } catch {
@@ -598,6 +673,190 @@ export class HousekeepingService {
         })
         .map((c) => c.abs),
     );
+  }
+
+  // ---------------- first-seen ledger ----------------
+
+  private ledger(): SeenLedger {
+    if (!this.seen) this.seen = SeenLedger.load();
+    return this.seen;
+  }
+
+  /** A likely migration / restore the user hasn't ruled on yet (shown on the admin page). */
+  getBulkChange(): BulkChange | null {
+    if (this.bulkCache === undefined) this.bulkCache = this.ledger().detectBulk();
+    return this.bulkCache;
+  }
+
+  /** The user confirmed [from, to] was a migration: age those files from their mtime. */
+  rebaseBulk(from: number, to: number): number {
+    if (this.current) throw new Error('有任务在执行，等它结束再操作');
+    const ledger = this.ledger();
+    const n = ledger.rebase(from, to);
+    ledger.dismiss(from, to);
+    ledger.save();
+    this.bulkCache = undefined;
+    this.logger?.info({ from, to, files: n }, 'housekeeping: ages rebased to mtime after bulk change');
+    return n;
+  }
+
+  /** The user said those files really did arrive then: stop suggesting it. */
+  dismissBulk(from: number, to: number): void {
+    if (this.current) throw new Error('有任务在执行，等它结束再操作');
+    const ledger = this.ledger();
+    ledger.dismiss(from, to);
+    ledger.save();
+    this.bulkCache = undefined;
+  }
+
+  // ---------------- disk pressure ----------------
+
+  private usage(p: string): { totalBytes: number; freeBytes: number } {
+    return (this.opts.diskUsage ?? diskUsage)(p);
+  }
+
+  /** Same device = same disk, so its pressure rules share one budget. */
+  private volumeKey(root: string): string {
+    try {
+      return String(fs.statSync(root).dev);
+    } catch {
+      return root;
+    }
+  }
+
+  /** One entry per disk that an enabled-for-this-run pressure rule lives on, with its usage now. */
+  private pressureVolumes(cfg: HousekeepingConfig, rules: HousekeepingRule[]): Map<string, PressureStat> {
+    const out = new Map<string, PressureStat>();
+    for (const rule of rules) {
+      if (rule.trigger !== 'pressure') continue;
+      const root = ruleRoot(rule);
+      if (!fs.existsSync(root)) continue;
+      const key = this.volumeKey(root);
+      const have = out.get(key);
+      if (have) {
+        have.ruleIds.push(rule.id);
+        continue;
+      }
+      let u: { totalBytes: number; freeBytes: number };
+      try {
+        u = this.usage(root);
+      } catch {
+        continue;
+      }
+      const used = u.totalBytes - u.freeBytes;
+      const { startUsedPct, stopUsedPct } = cfg.pressure;
+      const triggered = u.totalBytes > 0 && used >= (u.totalBytes * startUsedPct) / 100;
+      out.set(key, {
+        root: rule.root,
+        ruleIds: [rule.id],
+        totalBytes: u.totalBytes,
+        usedBefore: used,
+        startUsedPct,
+        stopUsedPct,
+        triggered,
+        needBytes: triggered ? Math.max(0, used - (u.totalBytes * stopUsedPct) / 100) : 0,
+        candidates: 0,
+        candidateBytes: 0,
+        doneBytes: 0,
+      });
+    }
+    return out;
+  }
+
+  /** Current usage of every disk with an enabled pressure rule (for the admin page). */
+  pressureStatus(): PressureStat[] {
+    const cfg = readConfig();
+    return [...this.pressureVolumes(cfg, cfg.rules.filter((r) => r.enabled)).values()];
+  }
+
+  /**
+   * Archive a disk's pooled pressure candidates, oldest first, until enough is
+   * freed to get back to stopUsedPct. The rest are "deferred": listed in
+   * previews (in the order they would go), only counted in real runs — a full
+   * list every night would bloat the run log.
+   */
+  private async drainPressure(
+    run: RunRecord,
+    vol: PressureStat,
+    pool: PoolItem[],
+    cfg: HousekeepingConfig,
+    archiveOk: boolean,
+    stop: () => boolean,
+  ): Promise<void> {
+    pool.sort((a, b) => a.c.touchedMs - b.c.touchedMs);
+    vol.candidates = pool.length;
+    vol.candidateBytes = pool.reduce((n, x) => n + x.c.size, 0);
+    const idle = vol.triggered
+      ? '已腾出足够空间，这次不用归档'
+      : `磁盘用量 ${pct(vol.usedBefore, vol.totalBytes)}，未到 ${vol.startUsedPct}%，暂不归档`;
+    const touched = new Set<RuleSummary>();
+    let freed = 0;
+    let i = 0;
+    for (const { c, rule, sum } of pool) {
+      touched.add(sum);
+      const base = { ruleId: rule.id, path: c.abs, size: c.size, mtimeMs: c.mtimeMs, touchedMs: c.touchedMs };
+      const go = vol.triggered && freed < vol.needBytes && (run.dryRun || archiveOk) && !stop();
+      if (!go) {
+        sum.deferred! += 1;
+        sum.deferredBytes! += c.size;
+        if (run.dryRun) run.entries.push({ ...base, status: 'deferred', note: idle });
+        continue;
+      }
+      sum.matched++;
+      sum.matchedBytes += c.size;
+      const entry: RunEntry = { ...base, status: 'pending', note: c.note };
+      run.entries.push(entry);
+      if (run.dryRun) {
+        freed += c.size;
+        continue;
+      }
+      i++;
+      run.phase = `磁盘用量超过 ${vol.startUsedPct}%，归档最旧的文件（已腾出 ${fmtGB(freed)} / 需要 ${fmtGB(vol.needBytes)}）`;
+      const res = await archiveFile(c, cfg.archiveRoot);
+      this.applyResult(run, sum, entry, c, res, cfg, '');
+      if (res.status === 'archived') freed += c.size;
+      if (i % 50 === 0) this.persist(run);
+    }
+    vol.doneBytes = freed;
+    recomputeTotals(run);
+    this.persist(run);
+  }
+
+  private applyResult(run: RunRecord, sum: RuleSummary, entry: RunEntry, c: Candidate, res: ActionResult, cfg: HousekeepingConfig, batchDir: string): void {
+    entry.status = res.status;
+    entry.note = res.note ?? entry.note;
+    if (res.status === 'archived' || res.status === 'trashed') {
+      entry.dest = res.dest;
+      if (res.status === 'archived') {
+        entry.sha1 = res.sha1;
+        this.appendArchiveManifest(cfg.archiveRoot, run.id, entry);
+      } else {
+        run.trashDir = batchDir;
+      }
+      sum.done++;
+      sum.doneBytes += c.size;
+    } else if (res.status === 'skipped') {
+      sum.skipped++;
+    } else {
+      sum.errors++;
+    }
+    recomputeTotals(run);
+  }
+
+  /**
+   * Called hourly: when automatic runs are on and a pressure rule's disk is over
+   * its start line, run now instead of waiting for the nightly cron. Resolves
+   * with the run, or null when nothing was started.
+   */
+  async checkPressure(): Promise<RunRecord | null> {
+    const cfg = readConfig();
+    if (!cfg.schedule.enabled || this.current) return null;
+    if (this.now() - this.lastPressureRunAt < PRESSURE_RETRY_MS) return null;
+    const vols = this.pressureVolumes(cfg, cfg.rules.filter((r) => r.enabled));
+    if (![...vols.values()].some((v) => v.triggered)) return null;
+    this.lastPressureRunAt = this.now();
+    this.logger?.info('housekeeping: disk over pressure line, starting a run');
+    return this.run({ trigger: 'pressure', dryRun: false });
   }
 
   private async filterByKind(
@@ -657,11 +916,17 @@ export class HousekeepingService {
       const res = await restoreFile(e);
       out.push({ path: e.path, ok: res.ok, note: res.note });
       if (res.ok) {
+        this.ledger().markFresh(e.path, e.size, e.mtimeMs, this.now());
         e.status = 'restored';
         e.note = `${res.note ?? '已恢复'}（${new Date().toLocaleString('zh-CN', { hour12: false })}）`;
       }
     }
     this.persist(run);
+    try {
+      this.ledger().save();
+    } catch {
+      /* ignore */
+    }
     this.logger?.info({ runId, restored: out.filter((r) => r.ok).length, failed: out.filter((r) => !r.ok).length }, 'housekeeping: restore');
     return out;
   }
