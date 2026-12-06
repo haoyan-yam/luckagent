@@ -45,7 +45,10 @@ export interface MemoryFileView {
   hook: string;
   /** Index-line characters attributed to this memory (shared lines split evenly; 0 if unindexed). */
   lineChars: number;
+  /** Reachable from MEMORY.md: a `[T](f.md)` link, or a `[[name]]` on an index line (see `nested`). */
   indexed: boolean;
+  /** Indexed only through a `[[name]]` sub-reference on another memory's index line, not a line of its own. */
+  nested: boolean;
   exists: boolean;
   sizeBytes: number | null;
   mtime: string | null;
@@ -62,6 +65,20 @@ export interface BotMemoryView {
 }
 
 const LINK_RE = /\[([^\]]+)\]\(<?([^)\s>]+\.md)>?\)/g;
+const WIKI_RE = /\[\[([^\]\n]+)\]\]/g;
+
+/**
+ * `[[name]]` sub-references on one index line, as memory file names. Bots
+ * near the index size limit fold related memories under a parent line
+ * (`- [场地](a.md) — 候选[[b]]·[[c]]`) instead of giving each its own line.
+ * Exported for tests.
+ */
+export function parseIndexWikiRefs(line: string): string[] {
+  return [...line.matchAll(WIKI_RE)].map((m) => {
+    const name = m[1].split('|')[0].trim().replace(/^\.\//, '');
+    return name.endsWith('.md') ? name : `${name}.md`;
+  });
+}
 const SEPARATORS_RE = /^[\s—–\-:：|｜·]+/;
 
 /**
@@ -162,19 +179,33 @@ export function readBotMemory(memDir: string | null): BotMemoryView {
 
   const files: MemoryFileView[] = [];
   const indexed = new Set<string>();
+  /** file → title of the index line that sub-references it via `[[name]]`. */
+  const nestedUnder = new Map<string, string>();
   for (const line of (indexRaw ?? '').split('\n')) {
     const entries = parseIndexLine(line);
+    const parent = entries[0]?.title ?? line.replace(WIKI_RE, '').replace(/^\s*[-*]\s*/, '').trim().slice(0, 40);
+    for (const ref of parseIndexWikiRefs(line)) if (!nestedUnder.has(ref)) nestedUnder.set(ref, parent);
     // A line grouping several memories costs each of them its share.
     const lineChars = entries.length ? Math.round(line.trim().length / entries.length) : 0;
     for (const entry of entries) {
       if (indexed.has(entry.file)) continue;
       indexed.add(entry.file);
-      files.push({ ...entry, lineChars, indexed: true, ...view(entry.file, onDisk.get(entry.file)) });
+      files.push({ ...entry, lineChars, indexed: true, nested: false, ...view(entry.file, onDisk.get(entry.file)) });
     }
   }
   for (const [file, st] of onDisk) {
     if (indexed.has(file)) continue;
-    files.push({ file, title: file.replace(/\.md$/, ''), hook: '', lineChars: 0, indexed: false, ...view(file, st) });
+    // A `[[name]]` pointing at a file that doesn't exist yet is a to-write marker, not a missing file.
+    const parent = nestedUnder.get(file);
+    files.push({
+      file,
+      title: file.replace(/\.md$/, ''),
+      hook: parent !== undefined ? `挂在「${parent}」下` : '',
+      lineChars: 0,
+      indexed: parent !== undefined,
+      nested: parent !== undefined,
+      ...view(file, st),
+    });
   }
   return { exists: true, memoryDir: memDir, index, files };
 }

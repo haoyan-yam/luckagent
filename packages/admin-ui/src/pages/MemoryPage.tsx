@@ -35,6 +35,8 @@ interface MemFileView {
   hook: string;
   lineChars: number;
   indexed: boolean;
+  /** Indexed only via a `[[name]]` on another memory's index line. */
+  nested?: boolean;
   exists: boolean;
   sizeBytes: number | null;
   mtime: string | null;
@@ -484,6 +486,11 @@ export default function MemoryPage() {
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>{r.file}</Typography.Text>
             {!r.exists && <Tag color="red" style={{ marginLeft: 6 }}>文件缺失</Tag>}
             {!r.indexed && <Tag color="gold" style={{ marginLeft: 6 }}>未入索引</Tag>}
+            {r.nested && (
+              <Tooltip title={r.hook || '经其他条目的 [[链接]] 挂入索引'}>
+                <Tag style={{ marginLeft: 6 }}>二级索引</Tag>
+              </Tooltip>
+            )}
           </div>
         </div>
       ),

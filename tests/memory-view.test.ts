@@ -99,6 +99,32 @@ describe('readBotMemory', () => {
     expect(v.files[5]).toMatchObject({ title: 'stray', lineChars: 0, frontmatter: null });
   });
 
+  it('counts [[name]] sub-references on index lines as nested, not unindexed', () => {
+    const dir = tmp();
+    writeFileSync(
+      join(dir, 'MEMORY.md'),
+      [
+        '- [场地](site.md) — 候选[[alt-a]]·[[alt-b.md]]·[[not-written-yet]]',
+        '- 存档：[[archived]]',
+        '',
+      ].join('\n'),
+    );
+    for (const f of ['site.md', 'alt-a.md', 'alt-b.md', 'archived.md', 'orphan.md']) writeFileSync(join(dir, f), 'x');
+
+    const v = readBotMemory(dir);
+    expect(v.files.map((f) => [f.file, f.indexed, f.nested])).toEqual([
+      ['site.md', true, false],
+      ['alt-a.md', true, true],
+      ['alt-b.md', true, true],
+      ['archived.md', true, true],
+      ['orphan.md', false, false],
+    ]);
+    expect(v.files[1].hook).toBe('挂在「场地」下');
+    expect(v.files[3].hook).toBe('挂在「存档：」下');
+    // a [[ref]] to a file not on disk is a to-write marker, not a missing file
+    expect(v.files.some((f) => f.file === 'not-written-yet.md')).toBe(false);
+  });
+
   it('handles a directory without an index', () => {
     const dir = tmp();
     writeFileSync(join(dir, 'a.md'), 'x');
