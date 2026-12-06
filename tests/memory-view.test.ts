@@ -125,6 +125,19 @@ describe('readBotMemory', () => {
     expect(v.files.some((f) => f.file === 'not-written-yet.md')).toBe(false);
   });
 
+  it('counts bare file names on index lines as nested when the file exists', () => {
+    const dir = tmp();
+    writeFileSync(join(dir, 'MEMORY.md'), '- [旧版存档](old.md) — 只作演进史(另见 v8.md / v9.md、ghost.md)\n');
+    for (const f of ['old.md', 'v8.md', 'v9.md', 'orphan.md']) writeFileSync(join(dir, f), 'x');
+    const v = readBotMemory(dir);
+    expect(v.files.map((f) => [f.file, f.indexed, f.nested]).sort()).toEqual([
+      ['old.md', true, false],
+      ['orphan.md', false, false],
+      ['v8.md', true, true],
+      ['v9.md', true, true],
+    ]);
+  });
+
   it('handles a directory without an index', () => {
     const dir = tmp();
     writeFileSync(join(dir, 'a.md'), 'x');

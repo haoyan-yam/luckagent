@@ -45,9 +45,9 @@ export interface MemoryFileView {
   hook: string;
   /** Index-line characters attributed to this memory (shared lines split evenly; 0 if unindexed). */
   lineChars: number;
-  /** Reachable from MEMORY.md: a `[T](f.md)` link, or a `[[name]]` on an index line (see `nested`). */
+  /** Reachable from MEMORY.md: a `[T](f.md)` link, or a `[[name]]` / bare `f.md` on an index line (see `nested`). */
   indexed: boolean;
-  /** Indexed only through a `[[name]]` sub-reference on another memory's index line, not a line of its own. */
+  /** Indexed only through a `[[name]]` or bare-file-name sub-reference on another memory's index line, not a line of its own. */
   nested: boolean;
   exists: boolean;
   sizeBytes: number | null;
@@ -66,6 +66,7 @@ export interface BotMemoryView {
 
 const LINK_RE = /\[([^\]]+)\]\(<?([^)\s>]+\.md)>?\)/g;
 const WIKI_RE = /\[\[([^\]\n]+)\]\]/g;
+const BARE_MD_RE = /(?:^|[\s(（:：,，、/|｜·])((?:\.\/)?[\w.\-]+\.md)(?=$|[\s)）,，、/|｜·;；。])/g;
 
 /**
  * `[[name]]` sub-references on one index line, as memory file names. Bots
@@ -185,6 +186,12 @@ export function readBotMemory(memDir: string | null): BotMemoryView {
     const entries = parseIndexLine(line);
     const parent = entries[0]?.title ?? line.replace(WIKI_RE, '').replace(/^\s*[-*]\s*/, '').trim().slice(0, 40);
     for (const ref of parseIndexWikiRefs(line)) if (!nestedUnder.has(ref)) nestedUnder.set(ref, parent);
+    // Bare file names (`另见 a.md / b.md`) point the bot at a file just as well; only count ones on disk.
+    const bare = line.replace(LINK_RE, '').replace(WIKI_RE, '');
+    for (const m of bare.matchAll(BARE_MD_RE)) {
+      const ref = m[1].replace(/^\.\//, '');
+      if (ref !== 'MEMORY.md' && onDisk.has(ref) && !nestedUnder.has(ref)) nestedUnder.set(ref, parent);
+    }
     // A line grouping several memories costs each of them its share.
     const lineChars = entries.length ? Math.round(line.trim().length / entries.length) : 0;
     for (const entry of entries) {
