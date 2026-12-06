@@ -86,7 +86,7 @@ function configPath(): string {
   return path.join(housekeepingDir(), 'config.json');
 }
 
-/** The four presets agreed for the first version; schedule starts OFF so an upgrade never deletes on its own. */
+/** Default presets; schedule starts OFF so an upgrade never deletes on its own. */
 export function defaultConfig(): HousekeepingConfig {
   const projects = projectsRoot();
   return {
@@ -142,19 +142,6 @@ export function defaultConfig(): HousekeepingConfig {
         include: ['**/*.zip'],
         exclude: ['*/outputs/**'],
         minAgeDays: 3,
-        minSizeMB: 0,
-        action: 'trash',
-      },
-      {
-        id: 'codex-exec',
-        name: 'Codex 生图会话',
-        enabled: true,
-        kind: 'codex-exec-sessions',
-        root: '~/.codex/sessions',
-        include: ['**/*.jsonl'],
-        exclude: [],
-        // image-gen 已用 --ephemeral，这里只是兜底；留一周给手动 `codex exec resume`
-        minAgeDays: 7,
         minSizeMB: 0,
         action: 'trash',
       },

@@ -248,7 +248,7 @@ df -h /System/Volumes/Data
 du -xhd1 ~ | sort -hr | head
 ```
 
-- **`~/.codex` 很大**（v0.7.29 及更早）：生图每次都会把带图片的会话写进 `~/.codex/sessions` 和 `thread_history_1.sqlite`。升级到 v0.7.30 后不再写；旧记录可以清——会话文件里 `"originator":"codex_exec"` 的都是生图留下的，可以删，`codex-tui` 是你手动开的 Codex 会话，按需保留；删 `thread_history_1.sqlite` 前先 `codex app-server daemon stop`，删完再 `start`。也可以直接用「清理归档」里的「Codex 生图会话」规则。
+- **`~/.codex` 很大**（v0.7.29 及更早）：生图每次都会把带图片的会话写进 `~/.codex/sessions` 和 `thread_history_1.sqlite`。升级到 v0.7.30 后不再写；旧记录可以清——会话文件里 `"originator":"codex_exec"` 的都是生图留下的，可以删，`codex-tui` 是你手动开的 Codex 会话，按需保留；删 `thread_history_1.sqlite` 前先 `codex app-server daemon stop`，删完再 `start`。
 - **`~/projects` 很大**：用管理台「清理归档」——先填归档目录、点「预览全部」看会处理哪些，再「立即执行」或打开定时；建议同时开「异常提醒」，可用空间低于提醒线时私聊或发群提醒。
 - **清理后空间没变**：「移到废纸篓」的规则要清空废纸篓才释放；执行记录里若有「没有废纸篓权限」，到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」给 node 授权后重跑。
 - **归档规则被跳过**：归档目录所在的硬盘没接上（执行记录和异常提醒都会写明）。
