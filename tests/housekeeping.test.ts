@@ -150,7 +150,7 @@ describe('validateConfig', () => {
     ] };
     const v = validateConfig(old);
     expect(v.ok && v.config.rules.map((r) => r.trigger)).toEqual(['pressure', 'always']);
-    expect(v.ok && v.config.pressure).toEqual({ startUsedPct: 80, stopUsedPct: 70 });
+    expect(v.ok && v.config.pressure).toEqual({ startUsedPct: 70, stopUsedPct: 60 });
     const trashPressure = { ...old, rules: [{ ...old.rules[1], trigger: 'pressure' }] };
     expect(validateConfig(trashPressure)).toMatchObject({ ok: false, error: expect.stringContaining('废纸篓') });
     expect(validateConfig({ ...old, pressure: { startUsedPct: 80, stopUsedPct: 78 } }).ok).toBe(false);

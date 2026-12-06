@@ -245,8 +245,8 @@ export default function HousekeepingPage() {
         archiveRoot: cfg.archiveRoot,
         cron: cfg.schedule.cron,
         enabled: cfg.schedule.enabled,
-        startUsedPct: cfg.pressure?.startUsedPct ?? 80,
-        stopUsedPct: cfg.pressure?.stopUsedPct ?? 70,
+        startUsedPct: cfg.pressure?.startUsedPct ?? 70,
+        stopUsedPct: cfg.pressure?.stopUsedPct ?? 60,
       });
     }
     // only when the server config changes
@@ -715,7 +715,7 @@ export default function HousekeepingPage() {
                 >
                   <Radio.Group
                     options={[
-                      { value: 'pressure', label: `磁盘紧张才执行（超过 ${cfg?.pressure?.startUsedPct ?? 80}%）` },
+                      { value: 'pressure', label: `磁盘紧张才执行（超过 ${cfg?.pressure?.startUsedPct ?? 70}%）` },
                       { value: 'always', label: '每次都执行' },
                     ]}
                   />

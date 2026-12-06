@@ -88,7 +88,7 @@ export const RULE_ACTIONS: RuleAction[] = ['archive', 'trash'];
 export const RULE_TRIGGERS: RuleTrigger[] = ['always', 'pressure'];
 
 export function defaultPressure(): PressureConfig {
-  return { startUsedPct: 80, stopUsedPct: 70 };
+  return { startUsedPct: 70, stopUsedPct: 60 };
 }
 const FONT_GLOBS = ['**/*.{ttf,otf,ttc}'];
 /** Bulky, regenerable-or-superseded file types in work/: images, documents, audio/video. */
