@@ -17,10 +17,11 @@ interface DashboardPayload {
     total: number;
     members: number;
     scheduled: number;
+    team: number;
     failed: number;
     failedScheduled: number;
     people: number;
-    perBot: Record<string, { members: number; scheduled: number; failed: number }>;
+    perBot: Record<string, { members: number; scheduled: number; team: number; failed: number }>;
   };
   skills: {
     days: string[];
@@ -41,12 +42,17 @@ interface DashboardPayload {
 interface FeedItem {
   ts: number;
   bot: string;
-  source: 'member' | 'scheduler';
+  source: 'member' | 'scheduler' | 'team';
   status: 'running' | 'done' | 'failed';
   summary: string;
   durationMs?: number;
   error?: string;
 }
+const FEED_SOURCE: Record<FeedItem['source'], { label: string; color?: string }> = {
+  member: { label: '成员', color: 'blue' },
+  scheduler: { label: '定时' },
+  team: { label: '团队', color: 'purple' },
+};
 interface MemFile {
   file: string;
   frontmatter: { name: string; description: string; type: string } | null;
@@ -238,7 +244,7 @@ export default function OverviewPage() {
           label="今日任务"
           value={t?.total ?? '-'}
           extra={t && t.failed > 0 ? <Tag color="red">{t.failed} 失败</Tag> : undefined}
-          sub={t && <Typography.Text type="secondary" style={{ fontSize: 12 }}>成员发起 {t.members}（{t.people} 人）· 定时 {t.scheduled}</Typography.Text>}
+          sub={t && <Typography.Text type="secondary" style={{ fontSize: 12 }}>成员发起 {t.members}（{t.people} 人）· 定时 {t.scheduled}{t.team ? ` · 团队 ${t.team}` : ''}</Typography.Text>}
         />
       </Col>
       <Col xs={12} lg={6}>
@@ -336,7 +342,7 @@ export default function OverviewPage() {
                   {f.status === 'running' ? '执行中' : fmt(f.ts, 'HH:mm')}
                 </Typography.Text>
                 <Typography.Text strong style={{ flex: 'none' }}>{f.bot}</Typography.Text>
-                <Tag color={f.source === 'member' ? 'blue' : undefined} style={{ margin: 0, flex: 'none' }}>{f.source === 'member' ? '成员' : '定时'}</Tag>
+                <Tag color={FEED_SOURCE[f.source].color} style={{ margin: 0, flex: 'none' }}>{FEED_SOURCE[f.source].label}</Tag>
                 <Typography.Text ellipsis={{ tooltip: f.summary }} style={{ flex: 1, minWidth: 0 }}>{f.summary || '—'}</Typography.Text>
                 {f.durationMs ? (
                   <Typography.Text type="secondary" style={{ fontSize: 12, flex: 'none' }}>{fmtDuration(f.durationMs)}</Typography.Text>
@@ -409,6 +415,7 @@ export default function OverviewPage() {
   type BotRow = BotOverview & {
     members: number;
     scheduled: number;
+    team: number;
     skills7d: number;
     memCount: number;
     memRatio: number;
@@ -422,6 +429,7 @@ export default function OverviewPage() {
         ...b,
         members: tb?.members ?? 0,
         scheduled: tb?.scheduled ?? 0,
+        team: tb?.team ?? 0,
         skills7d: dash?.skills.perBot[b.name] ?? 0,
         memCount: m?.count ?? 0,
         memRatio: m?.ratio ?? 0,
@@ -466,7 +474,7 @@ export default function OverviewPage() {
           <span>
             {b.today.tasks}
             <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>
-              {[b.members && `成员 ${b.members}`, b.scheduled && `定时 ${b.scheduled}`].filter(Boolean).join(' · ')}
+              {[b.members && `成员 ${b.members}`, b.scheduled && `定时 ${b.scheduled}`, b.team && `团队 ${b.team}`].filter(Boolean).join(' · ')}
             </Typography.Text>
             {b.today.failed > 0 && <Tag color="red" style={{ marginLeft: 6 }}>{b.today.failed} 失败</Tag>}
           </span>

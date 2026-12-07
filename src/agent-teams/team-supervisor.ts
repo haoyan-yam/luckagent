@@ -1,8 +1,12 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { BotRegistry, RegisteredBot } from '../api/bot-registry.js';
 import type { MessageBridge } from '../bridge/message-bridge.js';
 import type { ToolCall } from '../types.js';
 import type { Logger } from '../utils/logger.js';
 import type { AgentTeamStore, TeamAgent, TeamMessage, TeamRun, TeamTask } from './team-store.js';
+import { expandUserPath } from '../config.js';
+import { claudeProjectsDir } from '../engines/claude/session-lister.js';
 import { MEMBER_EVIDENCE_RULES } from './lead-mode.js';
 
 export interface AgentTeamSupervisorOptions {
@@ -96,10 +100,10 @@ export class AgentTeamSupervisor {
     if (this.stopped || this.tickInProgress) return;
     this.tickInProgress = true;
     try {
-      const bot = this.selectExecutionBot();
-      if (!bot) return;
       for (const team of this.options.store.listTeams()) {
         if (team.status !== 'active') continue;
+        const bot = this.selectTeamBot(team.name);
+        if (!bot) continue;
         this.markOpenWorkForIdleDigest(team.name);
         if (!this.hasActiveLeadAgent(team.name)) {
           this.drainLeaderActivityInbox(team.name);
@@ -124,17 +128,16 @@ export class AgentTeamSupervisor {
     }
   }
 
-  private selectExecutionBot(): RegisteredBot | undefined {
-    return this.options.registry.get('luckagent') ?? this.options.registry.listRegistered()[0];
-  }
-
   /**
-   * [design-note X] User-facing activity cards come from the bot that leads
-   * this team (it is the one in the user's chat), not from the execution host.
+   * [design-note X] A team runs on the bot that leads it: members work in that
+   * bot's working directory (its CLAUDE.md, project skills, files) and the
+   * activity cards come from the bot that is in the user's chat. Teams with no
+   * lead bot fall back to `luckagent`, else the first registered bot.
    */
-  private selectDisplayBot(teamName: string): RegisteredBot | undefined {
+  private selectTeamBot(teamName: string): RegisteredBot | undefined {
     return this.options.registry.listRegistered().find((bot) => bot.config.leadTeam?.team === teamName)
-      ?? this.selectExecutionBot();
+      ?? this.options.registry.get('luckagent')
+      ?? this.options.registry.listRegistered()[0];
   }
 
   private recoverStaleRunningRuns(): void {
@@ -245,12 +248,13 @@ export class AgentTeamSupervisor {
     );
 
     try {
-      this.applyAgentSession(bot.bridge, chatId, agent, !isolatedSession);
+      this.applyAgentSession(bot, chatId, agent, !isolatedSession);
       const result = await bot.bridge.executeApiTask({
         chatId,
         userId: 'agent-team-supervisor',
         sendCards: false,
         prompt: this.buildPrompt(teamName, agent, messages, tasks),
+        activityPrompt: describeRunForActivity(messages, tasks),
         onUpdate: (state) => {
           const current = this.options.store.getRun(teamName, run.id);
           if (!current || current.status !== 'running') return;
@@ -360,10 +364,19 @@ export class AgentTeamSupervisor {
     }
   }
 
-  private applyAgentSession(bridge: MessageBridge, chatId: string, agent: TeamAgent, reuseSession: boolean): void {
-    const sessionManager = bridge.getSessionManager();
+  private applyAgentSession(bot: RegisteredBot, chatId: string, agent: TeamAgent, reuseSession: boolean): void {
+    const sessionManager = bot.bridge.getSessionManager();
     if (agent.engine) sessionManager.setSessionEngine(chatId, agent.engine);
-    if (reuseSession && agent.sessionId) sessionManager.setSessionId(chatId, agent.sessionId, agent.engine);
+    if (!reuseSession || !agent.sessionId) return;
+    // Every engine runs Claude Code, whose transcripts live under the working
+    // directory's project folder. A session started on another bot (the team
+    // moved to a new host bot) cannot be resumed here: start fresh instead.
+    const cwd = bot.config.claude?.defaultWorkingDirectory;
+    if (cwd && !existsSync(join(claudeProjectsDir(expandUserPath(cwd)), `${agent.sessionId}.jsonl`))) {
+      this.logger.warn({ agent: agent.name, sessionId: agent.sessionId, bot: bot.name }, 'Agent Team session transcript not in this bot\'s workdir; starting a fresh session');
+      return;
+    }
+    sessionManager.setSessionId(chatId, agent.sessionId, agent.engine);
   }
 
   private setAgentIdleIfNoRunningRuns(teamName: string, agentName: string): void {
@@ -458,7 +471,7 @@ export class AgentTeamSupervisor {
     if (!team || team.status !== 'active') return;
     const chatIds = team.displayChatIds;
     if (chatIds.length === 0) return;
-    const bot = this.selectDisplayBot(teamName);
+    const bot = this.selectTeamBot(teamName);
     const bridge = bot?.bridge as MessageBridge & { sendAgentActivityCard?: (chatId: string, body: string) => Promise<void> };
     if (!bridge?.sendAgentActivityCard) return;
     const cardBody = [
@@ -532,6 +545,15 @@ function truncateActivity(text: string | undefined, max = 800): string {
 function messageReferencesTask(message: TeamMessage, taskId: number): boolean {
   const text = `${message.summary ?? ''}\n${message.body ?? ''}`;
   return text.includes(`#${taskId}`) || text.includes(`task ${taskId}`) || text.includes(`Task ${taskId}`);
+}
+
+/** What a run is about, for the admin live feed: the task subject, else the first message. Exported for tests. */
+export function describeRunForActivity(messages: TeamMessage[], tasks: TeamTask[]): string {
+  const task = tasks[0];
+  if (task) return `#${task.id} ${task.subject}`;
+  const message = messages[0];
+  if (message) return `${message.fromName ?? 'system'} 的消息：${message.summary || message.body}`;
+  return '团队协作任务';
 }
 
 const MEMBER_STEP_DETAIL_MAX = 80;

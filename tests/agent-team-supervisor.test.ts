@@ -1,10 +1,11 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { BotRegistry } from '../src/api/bot-registry.js';
 import { AgentTeamStore } from '../src/agent-teams/team-store.js';
-import { AgentTeamSupervisor, formatMemberStep } from '../src/agent-teams/team-supervisor.js';
+import { AgentTeamSupervisor, describeRunForActivity, formatMemberStep } from '../src/agent-teams/team-supervisor.js';
+import { claudeProjectsDir } from '../src/engines/claude/session-lister.js';
 
 const logger = {
   child: () => logger,
@@ -189,22 +190,27 @@ describe('AgentTeamSupervisor', () => {
     store.close();
   });
 
-  it('sends activity cards from the bot that leads the team, not the execution host', async () => {
+  it('runs members and sends activity cards on the bot that leads the team, not the fallback host', async () => {
     const store = makeStore();
     store.createTeam('demo', 'Demo', { displayChatIds: ['oc_main'] });
     store.createAgent('demo', { name: 'worker', engine: 'deepseek' });
     store.createTask('demo', { subject: 'Notify task', owner: 'worker' });
 
-    const executeApiTask = vi.fn(async () => ({ success: true, responseText: 'member report', sessionId: 'sid' }));
+    const hostExecute = vi.fn(async () => ({ success: true, responseText: 'wrong host', sessionId: 'sid' }));
     const hostCard = vi.fn();
-    const { registry } = makeRegistry(executeApiTask, vi.fn(), hostCard);
+    const { registry } = makeRegistry(hostExecute, vi.fn(), hostCard);
+    const leadExecute = vi.fn(async () => ({ success: true, responseText: 'member report', sessionId: 'sid' }));
     const leadCard = vi.fn();
     registry.register({
       name: 'LeadBot',
       platform: 'feishu',
-      bridge: { sendAgentActivityCard: leadCard },
+      bridge: {
+        getSessionManager: () => ({ setSessionEngine: vi.fn(), setSessionId: vi.fn() }),
+        executeApiTask: leadExecute,
+        sendAgentActivityCard: leadCard,
+      },
       sender: {},
-      config: { name: 'LeadBot', engine: 'claude', leadTeam: { team: 'demo' }, claude: {} },
+      config: { name: 'LeadBot', engine: 'claude', leadTeam: { team: 'demo' }, claude: { defaultWorkingDirectory: process.cwd() } },
     } as any);
     const supervisor = new AgentTeamSupervisor({ registry, store, logger, intervalMs: 60_000 });
 
@@ -212,10 +218,46 @@ describe('AgentTeamSupervisor', () => {
     await waitFor(() => {
       expect(leadCard).toHaveBeenCalledWith('oc_main', expect.stringContaining('demo / worker'));
     });
-    expect(executeApiTask).toHaveBeenCalledTimes(1); // still executed on the host
+    expect(leadExecute).toHaveBeenCalledTimes(1);
+    expect(hostExecute).not.toHaveBeenCalled();
     expect(hostCard).not.toHaveBeenCalled();
     supervisor.destroy();
     store.close();
+  });
+
+  it('resumes a member session only when its transcript is in the host bot\'s workdir', async () => {
+    const workdir = mkdtempSync(join(tmpdir(), 'luckagent-team-workdir-'));
+    const home = mkdtempSync(join(tmpdir(), 'luckagent-team-home-'));
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const projectDir = claudeProjectsDir(workdir, home);
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(join(projectDir, 'here.jsonl'), '');
+
+      const store = makeStore();
+      store.createTeam('demo', 'Demo');
+      store.createAgent('demo', { name: 'worker', engine: 'deepseek' });
+      store.createAgent('demo', { name: 'checker', engine: 'deepseek' });
+      store.setAgentSessionId('demo', 'worker', 'here', 'deepseek');
+      store.setAgentSessionId('demo', 'checker', 'elsewhere', 'deepseek');
+      store.createTask('demo', { subject: 'A', owner: 'worker' });
+      store.createTask('demo', { subject: 'B', owner: 'checker' });
+
+      const executeApiTask = vi.fn(async ({ chatId }: { chatId: string }) => ({ success: true, responseText: 'ok', sessionId: `new-${chatId}` }));
+      const { registry, setSessionId } = makeRegistry(executeApiTask);
+      (registry.get('luckagent') as any).config.claude.defaultWorkingDirectory = workdir;
+      const supervisor = new AgentTeamSupervisor({ registry, store, logger, intervalMs: 60_000 });
+
+      await supervisor.tick();
+      await waitFor(() => expect(executeApiTask).toHaveBeenCalledTimes(2));
+      expect(setSessionId).toHaveBeenCalledWith('team:demo:worker', 'here', 'deepseek');
+      expect(setSessionId).not.toHaveBeenCalledWith('team:demo:checker', 'elsewhere', 'deepseek');
+      supervisor.destroy();
+      store.close();
+    } finally {
+      process.env.HOME = prevHome;
+    }
   });
 
   it('records the member\'s latest step as live run output, replaced by the final reply', async () => {
@@ -724,5 +766,13 @@ describe('AgentTeamSupervisor', () => {
     expect(store.listMessages('demo', 'lead', true)).toHaveLength(0);
     supervisor.destroy();
     store.close();
+  });
+});
+
+describe('describeRunForActivity', () => {
+  it('names the task, else the first message', () => {
+    expect(describeRunForActivity([], [{ id: 3, subject: '写分镜' } as any])).toBe('#3 写分镜');
+    expect(describeRunForActivity([{ fromName: 'lead', summary: '自查一下', body: 'long' } as any], [])).toBe('lead 的消息：自查一下');
+    expect(describeRunForActivity([], [])).toBe('团队协作任务');
   });
 });

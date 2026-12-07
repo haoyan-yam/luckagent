@@ -13,15 +13,17 @@ describe('taskBreakdown', () => {
       { type: 'task_completed', botName: 'B', userId: 'ou_1', timestamp: 4 },
       { type: 'task_failed', botName: 'B', userId: 'ou_2', timestamp: 5 },
       { type: 'task_started', botName: 'B', userId: 'ou_3', timestamp: 6 }, // not finished
+      { type: 'task_completed', botName: 'B', chatId: 'team:t:worker', userId: 'agent-team-supervisor', timestamp: 7 },
     ]);
     expect(b).toEqual({
-      total: 5,
+      total: 6,
       members: 3,
       scheduled: 2,
+      team: 1,
       failed: 2,
       failedScheduled: 1,
-      people: 2,
-      perBot: { A: { members: 1, scheduled: 2, failed: 1 }, B: { members: 2, scheduled: 0, failed: 1 } },
+      people: 2, // a team run is not a person
+      perBot: { A: { members: 1, scheduled: 2, team: 0, failed: 1 }, B: { members: 2, scheduled: 0, team: 1, failed: 1 } },
     });
   });
 });
@@ -86,6 +88,11 @@ describe('summarizePrompt', () => {
     expect(summarizePrompt('帮我  把这张\n图换个背景'.repeat(5), 10)).toBe('帮我 把这张 图换个…');
     expect(summarizePrompt(undefined)).toBe('');
   });
+
+  it('drops round-context markers and HTML, and hides raw team-member prompts', () => {
+    expect(summarizePrompt('[以下是你本轮早先发来的内容，按时间顺序]\n\n<p>看下这个</p>\n\n[本条]\n\n改一下')).toBe('看下这个 改一下');
+    expect(summarizePrompt('You are Luckagent Agent Team member "worker" in team "x".')).toBe('团队协作任务');
+  });
 });
 
 describe('buildFeed', () => {
@@ -118,6 +125,20 @@ describe('buildFeed', () => {
     ]);
     expect(feed[1].error).toBe('boom');
     expect(feed[2].durationMs).toBe(5000);
+  });
+
+  it('labels Agent Team runs with team / member and the team source', () => {
+    const feed = buildFeed(
+      [
+        ev('task_started', 'Samsclubbot', 'team:sams-team:worker', at(14, 11), { userId: 'agent-team-supervisor', prompt: '#3 写分镜' }),
+        ev('task_completed', 'Samsclubbot', 'team:sams-team:checker:run-1', at(14, 10), { userId: 'agent-team-supervisor', prompt: '#4 自查' }),
+      ],
+      now,
+    );
+    expect(feed.map((f) => [f.bot, f.status, f.source, f.summary])).toEqual([
+      ['sams-team / worker', 'running', 'team', '#3 写分镜'],
+      ['sams-team / checker', 'done', 'team', '#4 自查'],
+    ]);
   });
 
   it('caps the list', () => {

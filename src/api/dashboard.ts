@@ -13,10 +13,27 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Activity rows the scheduler fires carry this userId; everything else came from a person. */
 export const SCHEDULER_USER = 'scheduler';
+/** Activity rows of Agent Team member runs carry this userId (team-supervisor.ts). */
+export const TEAM_USER = 'agent-team-supervisor';
+
+/** An Agent Team run's chat id: `team:<team>:<agent>[:<runId>]`. Exported for tests. */
+export function parseTeamChatId(chatId: string): { team: string; agent: string } | undefined {
+  const m = chatId.match(/^team:([^:]+):([^:]+)/);
+  return m ? { team: m[1], agent: m[2] } : undefined;
+}
+
+type TaskSource = 'member' | 'scheduler' | 'team';
+
+function taskSource(e: { userId?: string; chatId?: string }): TaskSource {
+  if (e.userId === SCHEDULER_USER) return 'scheduler';
+  if (e.userId === TEAM_USER || (e.chatId && parseTeamChatId(e.chatId))) return 'team';
+  return 'member';
+}
 
 export interface TaskEventLike {
   type: string;
   botName: string;
+  chatId?: string;
   userId?: string;
   timestamp: number;
 }
@@ -26,26 +43,32 @@ export interface TaskBreakdown {
   /** Requests from group members (not the scheduler). */
   members: number;
   scheduled: number;
+  /** Agent Team member runs (background, not asked by a person). */
+  team: number;
   failed: number;
   failedScheduled: number;
   /** Distinct people who asked something. */
   people: number;
-  perBot: Record<string, { members: number; scheduled: number; failed: number }>;
+  perBot: Record<string, { members: number; scheduled: number; team: number; failed: number }>;
 }
 
 /** Split finished tasks by who triggered them. Exported for tests. */
 export function taskBreakdown(events: Iterable<TaskEventLike>): TaskBreakdown {
-  const out: TaskBreakdown = { total: 0, members: 0, scheduled: 0, failed: 0, failedScheduled: 0, people: 0, perBot: {} };
+  const out: TaskBreakdown = { total: 0, members: 0, scheduled: 0, team: 0, failed: 0, failedScheduled: 0, people: 0, perBot: {} };
   const people = new Set<string>();
   for (const e of events) {
     if (e.type !== 'task_completed' && e.type !== 'task_failed') continue;
-    const scheduled = e.userId === SCHEDULER_USER;
+    const source = taskSource(e);
+    const scheduled = source === 'scheduler';
     const failed = e.type === 'task_failed';
-    const b = (out.perBot[e.botName] ||= { members: 0, scheduled: 0, failed: 0 });
+    const b = (out.perBot[e.botName] ||= { members: 0, scheduled: 0, team: 0, failed: 0 });
     out.total++;
     if (scheduled) {
       out.scheduled++;
       b.scheduled++;
+    } else if (source === 'team') {
+      out.team++;
+      b.team++;
     } else {
       out.members++;
       b.members++;
@@ -133,9 +156,19 @@ export function memoryActivity(
 // Live feed, skill ranking, recent memories
 // ---------------------------------------------------------------------------
 
+/** Wrapper lines round-context.ts puts around a turn's earlier messages; not what the user asked. */
+const ROUND_MARKERS = /\[(?:以下是你本轮早先发来的内容[^\]]*|本条|本轮历史拉取失败[^\]]*)\]/g;
+/** Old team-member rows recorded the raw member prompt, which opens with this boilerplate. */
+const TEAM_PROMPT_HEADER = /^You are Luckagent Agent Team (?:member|lead)\b/;
+
 /** One line of task text for the feed: a scheduled prompt's 【title】, else the first words. Exported for tests. */
 export function summarizePrompt(prompt: string | undefined, max = 30): string {
-  const text = (prompt ?? '').replace(/\s+/g, ' ').trim();
+  if (prompt && TEAM_PROMPT_HEADER.test(prompt)) return '团队协作任务';
+  const text = (prompt ?? '')
+    .replace(ROUND_MARKERS, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   const title = text.match(/^【([^】]{1,60})】/);
   if (title) return title[1].trim();
   return text.length > max ? `${text.slice(0, max)}…` : text;
@@ -150,8 +183,9 @@ export interface FeedEventLike extends TaskEventLike {
 
 export interface FeedItem {
   ts: number;
+  /** Bot name, or `<team> / <member>` for an Agent Team member run. */
   bot: string;
-  source: 'member' | 'scheduler';
+  source: TaskSource;
   status: 'running' | 'done' | 'failed';
   summary: string;
   durationMs?: number;
@@ -172,12 +206,14 @@ export function buildFeed(events: Iterable<FeedEventLike>, now = Date.now(), lim
   const out: FeedItem[] = [];
   for (const e of sorted) {
     const key = `${e.botName}|${e.chatId}`;
-    const source = e.userId === SCHEDULER_USER ? 'scheduler' : 'member';
+    const source = taskSource(e);
+    const teamRun = parseTeamChatId(e.chatId);
+    const bot = teamRun ? `${teamRun.team} / ${teamRun.agent}` : e.botName;
     if (e.type === 'task_completed' || e.type === 'task_failed') {
       if (!finishedAfter.has(key)) finishedAfter.set(key, e.timestamp);
       out.push({
         ts: e.timestamp,
-        bot: e.botName,
+        bot,
         source,
         status: e.type === 'task_failed' ? 'failed' : 'done',
         summary: summarizePrompt(e.prompt),
@@ -185,7 +221,7 @@ export function buildFeed(events: Iterable<FeedEventLike>, now = Date.now(), lim
         error: e.type === 'task_failed' ? e.errorMessage : undefined,
       });
     } else if (e.type === 'task_started' && !finishedAfter.has(key) && now - e.timestamp < RUNNING_MAX_MS) {
-      out.push({ ts: e.timestamp, bot: e.botName, source, status: 'running', summary: summarizePrompt(e.prompt) });
+      out.push({ ts: e.timestamp, bot, source, status: 'running', summary: summarizePrompt(e.prompt) });
     }
     if (out.length >= limit) break;
   }
