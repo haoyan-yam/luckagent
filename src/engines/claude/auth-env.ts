@@ -135,3 +135,27 @@ export function nonessentialTrafficSettings(env?: Readonly<Record<string, string
   const value = env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
   return value === undefined ? {} : { env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: value } };
 }
+
+/**
+ * Built-in tools bots never use from Feishu (terminal / claude.ai features).
+ * Denied so their definitions stay out of every turn's context (~8k tokens).
+ * AskUserQuestion stays: the bridge turns it into a Feishu card.
+ */
+export const BOT_DENIED_TOOLS = ['Workflow', 'SendFeedback', 'ReportFindings', 'ScheduleWakeup', 'ListAgents'] as const;
+
+/**
+ * Settings layered onto every bot-spawned Claude Code process (SDK `settings`
+ * or PTY `--settings`). Besides the per-connection traffic flag it turns off
+ * the owner's claude.ai connectors (artifacts, Claude Docs) — a local-login bot
+ * would otherwise inherit them: ~11k tokens of tools and instructions per turn,
+ * never used, and able to publish client material to the owner's claude.ai.
+ */
+export function botSessionSettings(env?: Readonly<Record<string, string | undefined>>): {
+  env: Record<string, string>;
+  permissions: { deny: string[] };
+} {
+  return {
+    env: { ENABLE_CLAUDEAI_MCP_SERVERS: 'false', ...nonessentialTrafficSettings(env).env },
+    permissions: { deny: [...BOT_DENIED_TOOLS] },
+  };
+}

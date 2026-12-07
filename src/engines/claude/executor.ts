@@ -5,7 +5,7 @@ import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKUserMessage, SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import type { BotConfigBase } from '../../config.js';
-import { resolveClaudeAuthEnv, nonessentialTrafficSettings } from './auth-env.js';
+import { resolveClaudeAuthEnv, botSessionSettings } from './auth-env.js';
 import type { Logger } from '../../utils/logger.js';
 import { AsyncQueue } from '../../utils/async-queue.js';
 import { makeCanUseTool } from './exit-plan-mode.js';
@@ -360,7 +360,7 @@ export class ClaudeExecutor {
       // Luckagent has no terminal — split-pane (tmux/iTerm2) teammate display
       // doesn't apply. Force in-process so teammates run inside the same
       // session and surface via SDK message origin / TeammateIdle hooks.
-      settings: { teammateMode: 'in-process', ...nonessentialTrafficSettings(authEnv), ...(this.config.claude.connection ? { apiKeyHelper: '' } : {}) },
+      settings: { teammateMode: 'in-process', ...botSessionSettings(authEnv), ...(this.config.claude.connection ? { apiKeyHelper: '' } : {}) },
       // Periodic AI summaries for foreground/background subagents. The SDK
       // emits these as `task_progress.summary`; StreamProcessor already
       // forwards task events into the card's "Background" panel, so enabling

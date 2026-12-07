@@ -1,4 +1,4 @@
-import { nonessentialTrafficSettings } from './auth-env.js';
+import { botSessionSettings } from './auth-env.js';
 /**
  * EXPERIMENTAL — Stage 1 (production hardening).
  *
@@ -415,7 +415,7 @@ export class PersistentClaudeExecutor extends EventEmitter {
       settingSources: ['user', 'project'],
       spawnClaudeCodeProcess: createSpawnFn(this.options.authEnv),
       ...(CLAUDE_EXECUTABLE ? { pathToClaudeCodeExecutable: CLAUDE_EXECUTABLE } : {}),
-      settings: { teammateMode: 'in-process', ...nonessentialTrafficSettings(this.options.authEnv), ...(this.options.authEnv?.ANTHROPIC_BASE_URL ? { apiKeyHelper: '' } : {}) },
+      settings: { teammateMode: 'in-process', ...botSessionSettings(this.options.authEnv), ...(this.options.authEnv?.ANTHROPIC_BASE_URL ? { apiKeyHelper: '' } : {}) },
       agentProgressSummaries: true,
     };
     if (this.options.model) queryOptions.model = this.options.model;

@@ -67,7 +67,7 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
 
   // ── writeSettings ────────────────────────────────────────────────────────
 
-  async function writeSettings(overrides?: { apiKeyHelper?: string; env?: Record<string, string> }): Promise<string> {
+  async function writeSettings(overrides?: { apiKeyHelper?: string; env?: Record<string, string>; permissions?: { deny?: string[] } }): Promise<string> {
     // Stop hook: Claude pipes hook JSON on stdin to the command.
     // We `cat` stdin into the sentinel file so the watcher sees it change.
     const stopCommand = `cat > ${sentinelPath}`;
