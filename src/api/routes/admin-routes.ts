@@ -21,6 +21,7 @@ import { buildFeed, memoryActivity, recentMemories, skillActivity, taskBreakdown
 import { MEMORY_INDEX_LIMITS, memoryDirCandidates, parseMemoryFrontmatter, readBotMemory, searchMemories, stripFrontmatter } from '../memory-view.js';
 
 export { memoryDirCandidates, parseMemoryIndex, type MemoryIndexEntry } from '../memory-view.js';
+import { findTeamLeadBot } from '../../agent-teams/team-supervisor.js';
 import { jsonResponse, parseJsonBody } from './helpers.js';
 import type { RouteContext } from './types.js';
 
@@ -416,7 +417,7 @@ export async function handleAdminRoutes(
 ): Promise<boolean> {
   if (await handleRestartRoutes(ctx, req, res, method, url)) return true;
   if (await handleModelConnectionRoutes(ctx, req, res, method, url)) return true;
-  const { registry, scheduler, logger, botsConfigPath, activityStore } = ctx;
+  const { registry, scheduler, logger, botsConfigPath, activityStore, agentTeamStore } = ctx;
 
 
   // GET /admin/api/skills — global + per-bot project-level skills (read-only)
@@ -667,6 +668,13 @@ export async function handleAdminRoutes(
         neverUsedSkills,
         memoryIndex,
         failuresToday,
+        pausedTeams: (agentTeamStore?.listTeams() ?? [])
+          .filter((t) => t.status === 'active' && !findTeamLeadBot(registry, t.name))
+          .map((t) => ({
+            team: t.name,
+            waiting: agentTeamStore!.listTasks(t.name).filter((k) => k.status === 'pending' || k.status === 'in_progress').length
+              + agentTeamStore!.listMessages(t.name, undefined, true).length,
+          })),
       }),
     });
     return true;

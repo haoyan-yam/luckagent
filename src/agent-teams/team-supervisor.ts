@@ -27,6 +27,17 @@ interface RunnableAgent {
 const DEFAULT_INTERVAL_MS = 5_000;
 const DEFAULT_MAX_PARALLEL_PER_AGENT = 4;
 
+/**
+ * [design-note X] A team runs only on the bot that leads it (bots.json
+ * `leadTeam`): members work in that bot's working directory (its CLAUDE.md,
+ * project skills, files) and activity cards come from the bot in the user's
+ * chat. No running lead bot → undefined, and the team is paused rather than
+ * run on some other bot. Exported for the admin attention list.
+ */
+export function findTeamLeadBot(registry: BotRegistry, teamName: string): RegisteredBot | undefined {
+  return registry.listRegistered().find((bot) => bot.config.leadTeam?.team === teamName);
+}
+
 export class AgentTeamSupervisor {
   private readonly logger: Logger;
   private readonly intervalMs: number;
@@ -37,6 +48,7 @@ export class AgentTeamSupervisor {
   private readonly inFlight = new Set<string>();
   private readonly inFlightRuns = new Map<string, { teamName: string; agentName: string; chatId: string; bridge: MessageBridge; taskIds: number[] }>();
   private readonly teamsAwaitingIdleDigest = new Set<string>();
+  private readonly pausedTeams = new Set<string>();
 
   constructor(private readonly options: AgentTeamSupervisorOptions) {
     this.logger = options.logger.child({ module: 'agent-team-supervisor' });
@@ -103,7 +115,18 @@ export class AgentTeamSupervisor {
       for (const team of this.options.store.listTeams()) {
         if (team.status !== 'active') continue;
         const bot = this.selectTeamBot(team.name);
-        if (!bot) continue;
+        if (!bot) {
+          // [design-note X] No lead bot → pause, never borrow another bot's
+          // workdir and skills. Tasks and messages wait; admin「待处理」shows it.
+          if (!this.pausedTeams.has(team.name)) {
+            this.pausedTeams.add(team.name);
+            this.logger.warn({ team: team.name }, 'Agent Team has no running lead bot (bots.json leadTeam); paused until one is back');
+          }
+          continue;
+        }
+        if (this.pausedTeams.delete(team.name)) {
+          this.logger.info({ team: team.name, bot: bot.name }, 'Agent Team lead bot is back; resuming');
+        }
         this.markOpenWorkForIdleDigest(team.name);
         if (!this.hasActiveLeadAgent(team.name)) {
           this.drainLeaderActivityInbox(team.name);
@@ -128,16 +151,8 @@ export class AgentTeamSupervisor {
     }
   }
 
-  /**
-   * [design-note X] A team runs on the bot that leads it: members work in that
-   * bot's working directory (its CLAUDE.md, project skills, files) and the
-   * activity cards come from the bot that is in the user's chat. Teams with no
-   * lead bot fall back to `luckagent`, else the first registered bot.
-   */
   private selectTeamBot(teamName: string): RegisteredBot | undefined {
-    return this.options.registry.listRegistered().find((bot) => bot.config.leadTeam?.team === teamName)
-      ?? this.options.registry.get('luckagent')
-      ?? this.options.registry.listRegistered()[0];
+    return findTeamLeadBot(this.options.registry, teamName);
   }
 
   private recoverStaleRunningRuns(): void {

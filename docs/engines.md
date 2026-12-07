@@ -96,7 +96,7 @@
 
 运行时要知道的几点：
 
-- 成员借执行宿主 bot 的进程跑（registry 里名为 `luckagent` 的 bot，没有则取第一个注册的 bot），用宿主的 DeepSeek 连接和工作目录；派单里写明要操作的目录。
+- 成员在带队 bot（`leadTeam` 指向该团队的 bot）的进程里跑，用它的工作目录、CLAUDE.md 和项目技能，DeepSeek 连接也按它的配置解析。找不到在线的带队 bot 的团队会暂停：任务和消息原样等着，管理台「待处理」提示，主管 bot 恢复后自动继续；不会借别的 bot 跑。
 - 指挥等成员时，卡片每 8 秒按团队状态刷新，显示成员最近一步；间隔用 `.env` 的 `LUCKAGENT_LEAD_PROGRESS_REFRESH_MS` 调。
 - 成员会话上一轮上下文达到 60k 换新会话，用 `LUCKAGENT_TEAM_MEMBER_ROLLOVER_TOKENS` 调，`0` 关闭；对所有团队生效。
 

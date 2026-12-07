@@ -66,8 +66,9 @@ verification into one command (evidence → acceptance commands → `git diff` �
 ≤5 spot checks); test tasks need reverse-verification output; send problems
 back (≤2 rework rounds); reply to the user in ≤15 lines.
 
-Runtime notes: members run on the execution host bot (`luckagent`, else the
-first registered bot) with its DeepSeek connection and working directory, so
+Runtime notes: members run on the bot that leads the team (bots.json
+`leadTeam`), in its working directory with its project skills; a team with no
+running lead bot is paused (tasks wait) rather than run on another bot. Still
 put target paths in the task. While the lead waits, its card refreshes every
 8s with each member's latest step (`LUCKAGENT_LEAD_PROGRESS_REFRESH_MS`).
 Member sessions (`team:*`) roll over at 60k context

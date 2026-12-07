@@ -20,7 +20,7 @@ function makeStore() {
   return new AgentTeamStore(logger, join(dir, 'teams.db'));
 }
 
-function makeRegistry(executeApiTask: any, stopChatTask = vi.fn(), sendAgentActivityCard = vi.fn()) {
+function makeRegistry(executeApiTask: any, stopChatTask = vi.fn(), sendAgentActivityCard = vi.fn(), leadTeam = 'demo') {
   const setSessionEngine = vi.fn();
   const setSessionId = vi.fn();
   const releaseChatExecutor = vi.fn(async () => {});
@@ -40,6 +40,7 @@ function makeRegistry(executeApiTask: any, stopChatTask = vi.fn(), sendAgentActi
     config: {
       name: 'luckagent',
       engine: 'deepseek',
+      leadTeam: { team: leadTeam },
       claude: { defaultWorkingDirectory: process.cwd() },
     },
   } as any);
@@ -190,7 +191,7 @@ describe('AgentTeamSupervisor', () => {
     store.close();
   });
 
-  it('runs members and sends activity cards on the bot that leads the team, not the fallback host', async () => {
+  it('runs members and sends activity cards on the bot that leads the team, not another bot', async () => {
     const store = makeStore();
     store.createTeam('demo', 'Demo', { displayChatIds: ['oc_main'] });
     store.createAgent('demo', { name: 'worker', engine: 'deepseek' });
@@ -198,7 +199,7 @@ describe('AgentTeamSupervisor', () => {
 
     const hostExecute = vi.fn(async () => ({ success: true, responseText: 'wrong host', sessionId: 'sid' }));
     const hostCard = vi.fn();
-    const { registry } = makeRegistry(hostExecute, vi.fn(), hostCard);
+    const { registry } = makeRegistry(hostExecute, vi.fn(), hostCard, 'other-team');
     const leadExecute = vi.fn(async () => ({ success: true, responseText: 'member report', sessionId: 'sid' }));
     const leadCard = vi.fn();
     registry.register({
@@ -221,6 +222,28 @@ describe('AgentTeamSupervisor', () => {
     expect(leadExecute).toHaveBeenCalledTimes(1);
     expect(hostExecute).not.toHaveBeenCalled();
     expect(hostCard).not.toHaveBeenCalled();
+    supervisor.destroy();
+    store.close();
+  });
+
+  it('pauses a team with no running lead bot instead of borrowing another bot, and resumes when it is back', async () => {
+    const store = makeStore();
+    store.createTeam('demo', 'Demo');
+    store.createAgent('demo', { name: 'worker', engine: 'deepseek' });
+    store.createTask('demo', { subject: 'Waits', owner: 'worker' });
+
+    const executeApiTask = vi.fn(async () => ({ success: true, responseText: 'ok', sessionId: 'sid' }));
+    const { registry } = makeRegistry(executeApiTask, vi.fn(), vi.fn(), 'other-team');
+    const supervisor = new AgentTeamSupervisor({ registry, store, logger, intervalMs: 60_000 });
+
+    await supervisor.tick();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(executeApiTask).not.toHaveBeenCalled();
+    expect(store.listTasks('demo')[0]).toMatchObject({ status: 'pending' });
+
+    (registry.get('luckagent') as any).config.leadTeam = { team: 'demo' };
+    await supervisor.tick();
+    await waitFor(() => expect(executeApiTask).toHaveBeenCalledTimes(1));
     supervisor.destroy();
     store.close();
   });

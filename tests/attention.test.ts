@@ -24,6 +24,14 @@ describe('buildAttention', () => {
     failuresToday: [],
   };
 
+  it('flags paused Agent Teams: error when work is waiting, warning when idle', () => {
+    const [busy] = buildAttention({ ...empty, pausedTeams: [{ team: 'a-team', waiting: 3 }, { team: 'b-team', waiting: 0 }] });
+    expect(busy).toMatchObject({ key: 'teams-paused', level: 'error', link: '/bots' });
+    expect(busy.title).toContain('2 个团队');
+    expect(busy.detail).toContain('a-team（3 项在等）');
+    expect(buildAttention({ ...empty, pausedTeams: [{ team: 'b-team', waiting: 0 }] })[0].level).toBe('warning');
+  });
+
   it('returns nothing when all is well', () => {
     expect(buildAttention({ ...empty, memoryIndex: [{ bot: 'A', ratio: 0.3 }] })).toEqual([]);
   });

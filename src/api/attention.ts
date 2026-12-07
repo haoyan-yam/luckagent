@@ -44,6 +44,8 @@ export interface AttentionInputs {
   neverUsedSkills: Array<{ bot: string; skill: string }>;
   memoryIndex: Array<{ bot: string; ratio: number }>;
   failuresToday: Array<{ bot: string }>;
+  /** Active Agent Teams with no running lead bot (paused); `waiting` = open tasks + unread messages. */
+  pausedTeams?: Array<{ team: string; waiting: number }>;
 }
 
 /** Fold the inputs into display items, errors first. Exported for tests. */
@@ -58,6 +60,18 @@ export function buildAttention(i: AttentionInputs): AttentionItem[] {
       title: `今天有 ${i.failuresToday.length} 个任务失败`,
       detail: `涉及 ${list(bots)}`,
       link: '/logs',
+    });
+  }
+
+  const paused = i.pausedTeams ?? [];
+  if (paused.length) {
+    const waiting = paused.reduce((n, t) => n + t.waiting, 0);
+    items.push({
+      key: 'teams-paused',
+      level: waiting ? 'error' : 'warning',
+      title: `${paused.length} 个团队找不到主管 bot，已暂停`,
+      detail: `${list(paused.map((t) => (t.waiting ? `${t.team}（${t.waiting} 项在等）` : t.team)))}。恢复主管 bot，或在机器人设置里给团队配上主管后自动继续`,
+      link: '/bots',
     });
   }
 
