@@ -9,7 +9,7 @@ import type * as http from 'node:http';
  * 401 without / with a wrong secret, 200 with the right one, and the
  * failed-auth lockout hitting only the misbehaving local client.
  */
-const SECRET = 'test-secret-0123456789abcdef';
+const SECRET = 'test-secret'; // deliberately low-entropy: not a real key
 let server: http.Server;
 let base: string;
 let home: string;

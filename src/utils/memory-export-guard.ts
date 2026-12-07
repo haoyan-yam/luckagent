@@ -970,8 +970,10 @@ export async function inspectOutboundFile(filePath: string, opts: { homeDir?: st
     }
     if (kind === 'gzip' || kind === 'bzip2' || kind === 'xz' || kind === 'zstd') {
       // 压缩的 tar？tar 会自动识别压缩格式。
+      // GNU tar (Linux) can "succeed" with an empty listing on compressed
+      // data that is not a tar at all — only a non-empty listing counts.
       const entries = await listEntries(filePath, 'tar');
-      if (entries !== null) {
+      if (entries !== null && entries.length > 0) {
         const why = archiveEntriesLookLikeMemory(entries);
         return why ? { blocked: true, reason: why } : { blocked: false };
       }
