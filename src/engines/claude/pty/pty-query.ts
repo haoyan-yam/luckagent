@@ -257,7 +257,10 @@ export const ptyQuery = (args: {
 
   boot.catch((err) => {
     logger.error({ err }, 'ptyQuery: boot failed');
-    out.finish();
+    // Fail (not finish) the stream: the persistent executor must see a crash
+    // and go through its restart / respawn budget with backoff — a clean end
+    // would make it spawn a fresh claude on every message with no limit.
+    void dispose(err instanceof Error ? err : new Error(`claude boot failed: ${String(err)}`));
   });
 
   // ── Scanner loop ─────────────────────────────────────────────────────────
@@ -495,8 +498,12 @@ export const ptyQuery = (args: {
       }
     } catch (err) {
       logger.warn({ err }, 'ptyQuery: prompt loop ended with error');
+      // Couldn't drive the session (claude died mid-type, a dialog blocked the
+      // input …): end the stream as a crash so the executor restarts it.
+      await dispose(err instanceof Error ? err : new Error(String(err)));
+      return;
     }
-    // Prompt source finished → no more turns will be started. Tear down.
+    // Prompt source finished (executor shutting down) → clean teardown.
     await dispose();
   }
 
@@ -588,9 +595,12 @@ export const ptyQuery = (args: {
         }),
       );
     }
-    // The session is gone; no further turns can run on it. Tear down so the
-    // caller's iteration ends cleanly instead of hanging forever.
-    void dispose();
+    // The session is gone; no further turns can run on it. Tear down and end
+    // the stream WITH an error (after the synthetic result above is drained),
+    // so the executor treats this as a crash: restart with resume, within its
+    // restart budget, instead of a silent "stream ended cleanly".
+    const why = info.signal ? `signal ${info.signal}` : `exit code ${info.exitCode}`;
+    void dispose(new Error(`claude process exited unexpectedly (${why})`));
   }
 
   // ── Lifecycle ────────────────────────────────────────────────────────────
@@ -628,7 +638,12 @@ export const ptyQuery = (args: {
     }
   }
 
-  async function dispose(): Promise<void> {
+  /**
+   * Tear everything down and end the output stream. With `failure` the
+   * stream ends by throwing it (an unexpected death); without, it ends
+   * cleanly (we were asked to stop).
+   */
+  async function dispose(failure?: Error): Promise<void> {
     if (disposed) return;
     disposed = true;
     try {
@@ -646,14 +661,15 @@ export const ptyQuery = (args: {
     } catch {
       /* ignore */
     }
-    out.finish();
+    if (failure) out.fail(failure);
+    else out.finish();
   }
 
   // ── The drop-in PtyQuery ─────────────────────────────────────────────────
   const query: PtyQuery = {
     [Symbol.asyncIterator]: () => out[Symbol.asyncIterator](),
     interrupt,
-    dispose,
+    dispose: () => dispose(),
   };
   return query;
 };

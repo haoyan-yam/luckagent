@@ -190,3 +190,27 @@ describe('AsyncQueue', () => {
     ca.catch(() => undefined);
   });
 });
+
+describe('AsyncQueue.fail', () => {
+  it('delivers queued items, then the consumer throws the error', async () => {
+    const q = new AsyncQueue<number>();
+    q.enqueue(1);
+    q.enqueue(2);
+    q.fail(new Error('boom'));
+    const seen: number[] = [];
+    await expect((async () => { for await (const n of q) seen.push(n); })()).rejects.toThrow('boom');
+    expect(seen).toEqual([1, 2]);
+  });
+
+  it('wakes a waiting consumer with the error; fail after finish is a no-op', async () => {
+    const q = new AsyncQueue<number>();
+    const consumer = (async () => { for await (const _ of q) { /* none */ } })();
+    q.fail(new Error('crash'));
+    await expect(consumer).rejects.toThrow('crash');
+
+    const done = new AsyncQueue<number>();
+    done.finish();
+    done.fail(new Error('late'));
+    await expect((async () => { for await (const _ of done) { /* none */ } return 'clean'; })()).resolves.toBe('clean');
+  });
+});

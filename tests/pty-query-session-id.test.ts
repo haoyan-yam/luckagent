@@ -174,7 +174,7 @@ describe('ptyQuery — session id reporting', () => {
     expect(res.session_id).toBe('live');
   });
 
-  it('typePrompt fails (blocked boot dialog): turn closes with the cause, no session id, stream ends', async () => {
+  it('typePrompt fails (blocked boot dialog): turn closes with the cause, no session id, stream ends as a crash', async () => {
     const { it, send } = start({
       next: {
         sessionId: 'never-written',
@@ -187,11 +187,48 @@ describe('ptyQuery — session id reporting', () => {
     expect(res.is_error).toBe(true);
     expect(res.result).toMatch(/Bypass Permissions disclaimer/);
     expect(res.session_id).toBe('');
-    // Exactly one result, then the stream finishes.
+    // Exactly one result, then the stream ends WITH the error, so the
+    // persistent executor treats it as a crash (restart budget + backoff).
+    await expect((async () => {
+      for (;;) {
+        const r = await it.next();
+        if (r.done) return 'clean';
+        expect(r.value?.type).not.toBe('result');
+      }
+    })()).rejects.toThrow(/Bypass Permissions disclaimer/);
+  });
+});
+
+describe('ptyQuery — how the stream ends', () => {
+  async function drain(it: AsyncIterator<any>): Promise<'clean'> {
     for (;;) {
       const r = await it.next();
-      if (r.done) break;
-      expect(r.value?.type).not.toBe('result');
+      if (r.done) return 'clean';
     }
+  }
+
+  it('claude dying unexpectedly: the error result is delivered, then the stream throws (a crash, not a clean end)', async () => {
+    const { it, send } = start({ next: { sessionId: 'live', jsonlPath: path.join(dir, 'live.jsonl') } });
+    send('hi');
+    await settle();
+    ctl.session!.fireExit(137);
+    const res = await nextResult(it);
+    expect(res.is_error).toBe(true);
+    await expect(drain(it)).rejects.toThrow(/exited unexpectedly \(exit code 137\)/);
+  });
+
+  it('claude dying while idle (no turn in flight) also ends the stream as a crash', async () => {
+    const { it } = start({ next: { sessionId: 'live', jsonlPath: path.join(dir, 'live.jsonl') } });
+    await settle();
+    ctl.session!.fireExit(1);
+    await expect(drain(it)).rejects.toThrow(/exited unexpectedly/);
+  });
+
+  it('dispose() (we asked it to stop) still ends the stream cleanly', async () => {
+    const { q, it } = start({ next: { sessionId: 'live', jsonlPath: path.join(dir, 'live.jsonl') } });
+    await settle();
+    await q.dispose();
+    ctl.session!.fireExit(0); // the exit our own dispose caused
+    await expect(drain(it)).resolves.toBe('clean');
   });
 });

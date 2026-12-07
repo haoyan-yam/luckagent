@@ -327,6 +327,38 @@ describe('ExecutorRegistry respawn counter reset (RESPAWN_COUNTER_RESET_MS)', ()
     expect(removed).toEqual([]);
   });
 
+  it('realistic sequence: long healthy run, then in-process restarts that all crash — still a fresh incident', () => {
+    // The executor's own restart loop sits between the first crash and the
+    // terminal close; each restart emits 'restarted' and refreshes
+    // healthySince. The verdict must come from the FIRST crash.
+    const { registry, entry, removed } = wired(3, 6 * 60 * 1000);
+    const exec = entry.executor;
+    exec.emit('crashed', new Error('claude exited'));   // after 6 healthy minutes
+    exec.emit('restarted', 'sid');                      // in-process restart #1
+    exec.emit('crashed', new Error('claude exited'));   // dies again right away
+    exec.emit('restarted', 'sid');                      // in-process restart #2
+    exec.emit('crashed', new Error('claude exited'));
+    exec.state = 'closed';                              // restart budget spent
+    exec.emit('closed');
+    expect(entry.respawnAttempts).toBe(0);
+    expect(entry.crashed).toBe(true);
+    expect(registry.executors.has('chat-reset')).toBe(true);
+    expect(removed).toEqual([]);
+  });
+
+  it('crash loop right after a respawn (first crash after 10 s) keeps the spent budget', () => {
+    const { registry, entry, removed } = wired(3, 10 * 1000);
+    const exec = entry.executor;
+    exec.emit('crashed', new Error('x'));
+    exec.emit('restarted', 'sid');
+    exec.emit('crashed', new Error('x'));
+    exec.state = 'closed';
+    exec.emit('closed');
+    expect(entry.respawnAttempts).toBe(3);
+    expect(registry.executors.has('chat-reset')).toBe(false);
+    expect(removed).toEqual(['chat-reset']);
+  });
+
   it('budget spent and crashed again within 1 min: still a crash loop, slot removed', () => {
     const { registry, entry, removed, crash } = wired(3, 60 * 1000);
     crash();

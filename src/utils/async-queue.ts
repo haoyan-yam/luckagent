@@ -11,6 +11,7 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
   private queue: T[] = [];
   private waiters: Array<() => void> = [];
   private finished = false;
+  private error: unknown = undefined;
 
   enqueue(item: T): void {
     if (this.finished) return;
@@ -19,6 +20,18 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
   }
 
   finish(): void {
+    this.finished = true;
+    this.wakeAll();
+  }
+
+  /**
+   * End the stream abnormally: consumers still receive every item already
+   * queued, then their `for await` throws `err` instead of ending cleanly.
+   * Lets a producer tell "the source crashed" apart from "the source is done".
+   */
+  fail(err: unknown): void {
+    if (this.finished) return;
+    this.error = err ?? new Error('stream failed');
     this.finished = true;
     this.wakeAll();
   }
@@ -34,7 +47,10 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
       while (this.queue.length > 0) {
         yield this.queue.shift()!;
       }
-      if (this.finished) return;
+      if (this.finished) {
+        if (this.error !== undefined) throw this.error;
+        return;
+      }
       await new Promise<void>((r) => {
         this.waiters.push(r);
       });

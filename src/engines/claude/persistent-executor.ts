@@ -1193,8 +1193,11 @@ export class PersistentClaudeExecutor extends EventEmitter {
     try {
       await this.start();
     } catch (err) {
-      this.options.logger.error({ err }, 'PersistentExecutor: restart failed');
-      this.transition('crashed');
+      // Terminal: 'closed' (not a dangling 'crashed') so the registry's close
+      // handler runs — 'crashed' was already emitted, so it parks the slot for
+      // a backed-off respawn instead of leaving a dead executor in the pool.
+      this.options.logger.error({ err }, 'PersistentExecutor: restart failed; closing');
+      this.transition('closed');
     }
   }
 }
