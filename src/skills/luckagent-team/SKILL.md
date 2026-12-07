@@ -56,8 +56,15 @@ missing team is created on save with `worker` + `checker` on DeepSeek. One
 team per lead bot. Restart the bridge to apply. Recommended lead connection:
 local Claude login (`modelConnection: "local"`).
 
-Lead-mode rules in short: don't redo members' work; dispatch everything at
-once; for inventory/search tasks also dispatch `checker` back-to-back (tell it
+Lead-mode rules in short: decide who does it first — the lead keeps the
+thinking (creative work, plan skeletons and key judgements, PPT logic and
+layout, client-facing wording, data conclusions and definitions) and
+dispatches the mechanical work (doc tidying, file ops, research, sheet
+filling, batch images); if a task needs earlier chat context or goes to a
+client, do it yourself or write that context into the dispatch (members can't
+see the chat: definitions, the owner's rules, what internal info must stay out);
+an explicit "do it yourself" / "hand it to the team" from the owner wins.
+Don't redo members' work; dispatch everything at once; for inventory/search tasks also dispatch `checker` back-to-back (tell it
 not to read worker's results) and reconcile every column; for batch outputs
 (many items each checkable: batch image crops, batch sheet rows, lists) have
 `checker` review every item after worker delivers and report only the failing

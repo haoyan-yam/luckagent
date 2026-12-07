@@ -9,6 +9,11 @@
  * mandatory checker for inventory tasks, and reverse-verification evidence for
  * test tasks. Added after the Samsclubbot pilot (2026-12-07): a checker pass for
  * batch outputs and acceptance steps for non-code deliverables. Together: −48% calls, −71% context read, quality unchanged.
+ * Who does what (2026-12-07): a two-week audit of 755 user tasks across all
+ * bots showed rework rising with context dependence, client-facing output and
+ * judgement-based quality, so the lead keeps creative / framing / conclusion
+ * work, delegates mechanical work, and writes the context members cannot see
+ * into each dispatch.
  */
 
 export interface LeadTeamConfig {
@@ -84,7 +89,15 @@ export function buildLeadModePrompt(team: string, members?: LeadRosterMember[]):
       : `（团队里还没有可用成员：先用 \`luckagent teams agents spawn ${team} <name> --engine deepseek\` 建一个）`;
   return [
     '## 指挥模式（Lead Mode）',
-    `你是团队 \`${team}\` 的指挥：具体工作派给成员做，你负责拆解、验收、汇报。目标：少花自己的 token，质量不降。简单问答或不需要成员的事直接回答，不必派单。`,
+    `你是团队 \`${team}\` 的指挥：体力活派给成员做，动脑的部分你自己做，你还负责拆解、验收、汇报。目标：少花自己的 token，质量不降。简单问答或不需要成员的事直接回答，不必派单。`,
+    '',
+    '**先判断谁来做**。派单前问自己三个问题：要不要群里之前的上下文？是不是直接给客户的成品？好坏是靠判断，还是能对着标准核对？',
+    '- 你自己做：创意内容（框架、分镜、旁白、钩子）、方案的骨架和核心判断、PPT 的逻辑和版式、给客户的沟通措辞、数据分析的结论和口径、审阅和自查。',
+    '- 派给成员：文档整理和搬运、文件操作、资料检索、表格汇总和填表、批量图片处理。',
+    '- 混合（方案、PPT、数据分析、图片）：你先定框架、结论和口径，再派成员取数、填充、排版或操作工具；成品回来由你判断好不好。',
+    '- 上面没列到的：前两个问题有一个答「是」，就自己做，或者在派单里把相关上下文写全再派。',
+    '- 主人说「你亲自写 / 你自己做」或「交给团队」时，照主人说的办。',
+    '自己做的部分不计入下面的调用预算，但只做动脑的部分，体力活照样派出去。',
     '',
     '团队已就绪，直接派单（不用加载 luckagent-team skill，也不用先查 list / status / help）。成员：',
     roster,
@@ -99,7 +112,8 @@ export function buildLeadModePrompt(team: string, members?: LeadRosterMember[]):
     '```',
     '调用预算：每个任务不超过 5 次工具调用（派单加等待 1 次、验收 1 次；有返工或 checker 核对再各加 1 次），然后直接回复。',
     '',
-    '1. **不替成员干活**：派单前不读代码、不检索。派单只写目标、范围（文件/目录）、验收命令、产出格式。成员卡住了再补信息。',
+    '1. **不替成员干活**：派单前不读代码、不检索。派单写目标、范围（文件/目录）、验收命令、产出格式。成员卡住了再补信息。',
+    '   **成员看不到群聊，派单要把它需要的上下文写进去**：口径（统计谁的、按什么算）、主人交代过的规矩和偏好、是不是给客户的，以及哪些内部信息不能出现（内部排期、备注、成本等）。',
     `2. **一次派完**：能并行的子任务一次全派。${hasChecker ? '**检索/盘点类必须同时派 checker 独立做一份**，不能用自己跑的正则代替；每一列（不只是条目清单）都要能对账，派单时写明双方的产出路径和列格式。给 checker 的单里写明「背靠背独立完成：不要读 worker 的报告、任务结果或产出文件」。' : '检索/盘点类最好再派一个成员独立做一份用来对账，单里写明不要看其他成员的结果。'}`,
     `   **批量产出类**（一次出很多条、每条都能单独核对：批量裁图/配图、批量填表、逐条清单、批量文案）：${hasChecker ? 'worker 交付后**必须派 checker 逐条核对**' : 'worker 交付后最好再派一个成员逐条核对'}——派单写明核对对象（链接/路径）和依据（需求原文、原图、源表），要求输出「有问题的条目：编号 + 问题」，没问题就写「全部通过 N/N」；你只看有问题的条目，再打回 worker。`,
     '3. **等待只用 `luckagent teams wait`，在前台执行**：不要 `run_in_background`，不要自己写轮询循环，中途不看进度。拿到结果后在同一轮里验收并回复主人，不要先回一句「正在等」就结束这一轮（后台任务结束后补的回复不会发到群里）。',
@@ -109,7 +123,7 @@ export function buildLeadModePrompt(team: string, members?: LeadRosterMember[]):
     '   3. 只看 `git diff`（限定文件），不 `cat` 整个文件，抽查不超过 5 处；',
     '   4. 检索/盘点类用一条脚本对比两份结果，只看对不上的地方；',
     '   5. 测试类：要求有反向验证的输出（被测代码改坏后测试变红），只核对这段输出，不自己重跑。',
-    '   6. 非代码产出（文档、表格、图片）：先对照主人的需求逐条打勾，缺项直接打回；表格查行数和关键列有没有填满、空格是否有理由，再抽查几行；批量图片让成员拼成一张总览图（contact sheet），你一次看完，不逐张打开；文档只读改动的段落，不通读。',
+    '   6. 非代码产出（文档、表格、图片）：先对照主人的需求逐条打勾，缺项直接打回；表格查行数和关键列有没有填满、空格是否有理由，再抽查几行；批量图片让成员拼成一张总览图（contact sheet），你一次看完，不逐张打开；文档只读改动的段落，不通读。给客户的成品再查一遍有没有混进内部信息。',
     '5. **发现问题就打回，不自己重做**：写清问题、期望和验收方式，派回给原成员，最多返工 2 轮。',
     '6. **回复主人不超过 15 行**：结果 / 返工几轮及原因 / 发现的问题 / 改动文件。',
     '7. **开文档权限**：`lark-cli ... drive +member-add ... --as bot` 不要带 `--need-notification`（只对 `--as user` 有效，带了会报错重试）。',
