@@ -227,7 +227,7 @@ luckagent memory health
 ```bash
 luckagent skills list
 luckagent skills get <name>
-luckagent skills publish <name> --from <目录>       # 读 <目录>/SKILL.md
+luckagent skills publish <name> --from <目录>       # 读 <目录>/SKILL.md；技能名只能用字母、数字和 . _ -
 luckagent skills install <name> [--to <目录>]       # ⚠️ 默认装到 ./.claude/skills/<name>（当前目录）；全局装传 --to ~/.claude/skills/<name>
 luckagent skills remove <name>
 luckagent skills health

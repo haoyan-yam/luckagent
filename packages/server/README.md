@@ -62,7 +62,7 @@ GET    /api/memory/folders/tree
 GET    /api/memory/folders/:idOrPath
 POST   /api/memory/folders
 DELETE /api/memory/folders/:idOrPath
-GET    /api/memory/documents[?folder_id=|prefix=&limit=&offset=]
+GET    /api/memory/documents[?folder_id=|prefix=&limit=&offset=]   # 返回 has_more / next_offset；按它们翻页（权限过滤在分页之后，一页不满不代表结束）
 POST   /api/memory/documents
 GET    /api/memory/documents/:idOrPath
 PATCH  /api/memory/documents/:idOrPath

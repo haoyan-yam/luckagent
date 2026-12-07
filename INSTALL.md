@@ -193,6 +193,7 @@ bash ~/luckagent/scripts/uninstall.sh
 
 移除 PM2 进程、安装目录（含 `.env`/`bots.json`）、状态目录、CLI 与随装技能；
 **保留** bot 工作区根目录（默认 `~/projects/`）与项目记忆、brew/node/lark-cli/claude 以及 ffmpeg/LibreOffice/poppler/字体等共享工具（脚本结尾会列出保留项与可选清理命令）。
+清理归档的回收站里如果还有未到保留期的文件，会先整体移到 `~/Luckagent回收站-<时间>`，确认不需要后自行删除。
 
 ## 9. 常见问题（更多见 docs/troubleshooting.md）
 

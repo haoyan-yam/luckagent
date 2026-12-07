@@ -187,7 +187,7 @@ tailscale serve --bg 9100
 - **安全边界**：只有你 tailnet 里的设备能访问，局域网和公网都访问不到。HTTPS 证书由 Tailscale 自动签发。bridge 仍然只监听回环地址，所有数据接口照常要求 `API_SECRET`，本机来的请求也不会跳过检查。
 - **重启后仍有效**：`--bg` 的配置会保留，部署机重启后自动恢复。关闭执行 `tailscale serve --https=443 off`。
 - **不要用 `tailscale funnel`**：它会把管理台公开到互联网。
-- **限流共用一个来源**：经过转发，所有远端请求在 bridge 看来都来自 `127.0.0.1`，跟本机的 CLI 和 bot 调用算同一个来源。每分钟 300 次的请求上限由两边共用；远端一分钟内输错密钥超过 10 次触发锁定后，本机的 `luckagent talk` 等调用也会暂时收到 429（约 1 分钟）。tailnet 里只有自己的设备时风险很低；确实需要区分时可在 `.env` 设 `LUCKAGENT_TRUST_PROXY=1`，按转发头里的真实来源计数，代价是要信任这个请求头。
+- **限流共用一个来源**：经过转发，所有远端请求在 bridge 看来都来自 `127.0.0.1`，每分钟 300 次的请求上限与本机的 CLI 和 bot 调用共用。密钥错误的锁定：转发请求带 `X-Forwarded-For` 头时按来源 IP 计数，远端输错触发锁定后本机调用也会暂时收到 429（约 1 分钟）；不带该头时按「本机 + 所用凭证」计数，只锁住用错密钥的那个客户端。确实需要按真实来源区分时可在 `.env` 设 `LUCKAGENT_TRUST_PROXY=1`，代价是要信任这个请求头。
 - **不推荐**把 `LUCKAGENT_API_HOST` 直接设成 Tailscale 地址（`100.x.y.z`）：只有 HTTP，开机时 Tailscale 晚于 bridge 启动会导致绑定失败，本机 CLI 默认的 `localhost:9100` 也要跟着改。
 
 ### ssh 端口转发
@@ -205,7 +205,8 @@ ssh -L 9100:127.0.0.1:9100 you@server
 - **默认只绑 127.0.0.1**。bridge 监听地址由 `LUCKAGENT_API_HOST` 控制，默认回环——同机浏览器可访问，外部网络不可达。远程访问用 Tailscale Serve 或 ssh 端口转发，不需要改监听地址，见[远程访问](#远程访问)。
 - **设 `LUCKAGENT_API_HOST=0.0.0.0` 之前想清楚**：管理台与 API 能创建 bot、投任务、让 agent 在服务器上执行任意命令——暴露它约等于暴露一个 shell。确要暴露时：必须设置强 `API_SECRET`；用防火墙 / 安全组把 9100 限制到可信来源 IP；最好再套一层带 TLS 的反向代理。9200（core）同理，默认也是回环。
 - **鉴权边界**：`/admin` 与 `/admin/*` 的**静态资源**（HTML/JS）免鉴权——它们只是公开的前端代码；但所有数据接口（`/admin/api/*` 与 `/api/*`）一律要求 Bearer。`/api/health` 是唯一例外，只回状态与 uptime，供探活。
-- **内置限流**：每 IP 每分钟 300 请求；一分钟内鉴权失败超过 10 次会被锁定约 1 分钟（返回 429，带 Retry-After）。可用 `LUCKAGENT_RATE_LIMIT_MAX` / `LUCKAGENT_RATE_LIMIT_AUTH_FAILS` 调整，`LUCKAGENT_RATE_LIMIT_DISABLED=1` 关闭（不建议）。
+- **内置限流**：每 IP 每分钟 300 请求；一分钟内鉴权失败超过 10 次会被锁定约 1 分钟（返回 429，带 Retry-After）。远程来源按 IP 锁；直接从本机发起的请求按「本机 + 所用凭证」锁，一个拿着旧密钥的 CLI 只锁住自己，不连累管理台和其他 bot。
+- **没设 `API_SECRET` 时**：API 不做鉴权、只监听回环地址；为防止你在浏览器里打开的网页偷偷调用本机 API，此时会拒绝 Host / Origin 不是本机的请求，以及非 JSON 正文的写请求（返回 403）。CLI 和 bot 的调用不受影响。仍然强烈建议设置 `API_SECRET`。可用 `LUCKAGENT_RATE_LIMIT_MAX` / `LUCKAGENT_RATE_LIMIT_AUTH_FAILS` 调整，`LUCKAGENT_RATE_LIMIT_DISABLED=1` 关闭（不建议）。
 
 ## 管理台后端接口
 
