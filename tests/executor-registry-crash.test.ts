@@ -19,6 +19,8 @@ vi.mock('../src/engines/claude/persistent-executor.js', async () => {
     getSessionId() { return this.sessionId; }
     getLastActivityAt() { return Date.now(); }
     hasActiveTurn() { return false; }
+  isBusy() { return false; }
+    isBusy() { return false; }
     async start() { this.state = 'ready'; }
     async shutdown() { this.state = 'closed'; this.emit('closed'); }
     constructor() { super(); mockInstances.push(this); }
@@ -56,6 +58,7 @@ class FakeExecutor extends EventEmitter {
   getSessionId() { return this.sessionId; }
   getLastActivityAt() { return Date.now(); }
   hasActiveTurn() { return false; }
+  isBusy() { return false; }
   async start() { this.state = 'ready'; }
   async shutdown() { this.state = 'closed'; this.emit('closed'); }
   /** Simulate the executor exhausting its restart budget and dying. */

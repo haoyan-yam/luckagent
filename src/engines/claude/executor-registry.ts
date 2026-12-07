@@ -209,16 +209,26 @@ export class ExecutorRegistry extends EventEmitter {
       }
     }
 
-    // Make room if at capacity (LRU = first-inserted Map key)
+    // Make room if at capacity: evict the least-recently-active IDLE executor.
+    // A busy one (turn in flight, or waiting on the user's answer) is never
+    // evicted — killing it would cut a running task off mid-way. If every
+    // slot is busy we go over capacity rather than kill work; the overflow
+    // shrinks again as turns finish and idle executors time out.
     const max = this.opts.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_PER_BOT;
     while (this.executors.size >= max) {
-      const oldestKey = this.executors.keys().next().value as string | undefined;
-      if (!oldestKey) break;
-      const oldest = this.executors.get(oldestKey)!;
-      this.executors.delete(oldestKey);
-      this.opts.logger.info({ evictChatId: oldestKey, capacity: max }, 'ExecutorRegistry: LRU evicting');
-      this.emit('executor-removed', oldestKey);
-      void oldest.executor.shutdown('lru-evict');
+      const victimKey = this.pickEvictionVictim();
+      if (!victimKey) {
+        this.opts.logger.warn(
+          { chatId, poolSize: this.executors.size, capacity: max },
+          'ExecutorRegistry: pool full and every executor is busy — over capacity instead of evicting a running turn',
+        );
+        break;
+      }
+      const victim = this.executors.get(victimKey)!;
+      this.executors.delete(victimKey);
+      this.opts.logger.info({ evictChatId: victimKey, capacity: max }, 'ExecutorRegistry: LRU evicting');
+      this.emit('executor-removed', victimKey);
+      void victim.executor.shutdown('lru-evict');
     }
 
     // Create + start
@@ -241,6 +251,21 @@ export class ExecutorRegistry extends EventEmitter {
     this.opts.logger.info({ chatId, poolSize: this.executors.size }, 'ExecutorRegistry: acquired new executor');
     this.emit('executor-added', chatId);
     return executor;
+  }
+
+  /** The idle executor with the oldest activity, or undefined if all are busy. */
+  private pickEvictionVictim(): string | undefined {
+    let victim: string | undefined;
+    let oldest = Infinity;
+    for (const [key, entry] of this.executors) {
+      if (entry.executor.isBusy()) continue;
+      const at = entry.executor.getLastActivityAt();
+      if (at < oldest) {
+        oldest = at;
+        victim = key;
+      }
+    }
+    return victim;
   }
 
   /**

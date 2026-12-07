@@ -14,7 +14,11 @@ interface PendingSlashPicker {
   command: string;
   options: string[];
   cardMessageId: string;
+  openedAt: number;
 }
+
+/** An unanswered picker stops intercepting replies after this long. */
+export const SLASH_PICKER_TTL_MS = 5 * 60 * 1000;
 
 export class SlashPickerController {
   private pending = new Map<string, PendingSlashPicker>();
@@ -77,15 +81,44 @@ export class SlashPickerController {
       command: cmd,
       options: spec.options.map((o) => o.label),
       cardMessageId,
+      openedAt: Date.now(),
     });
     this.deps.logger.info({ chatId, cmd, cardMessageId }, 'MessageBridge: slash picker card opened');
     return true;
+  }
+
+  /**
+   * Drop an open picker for this chat (if any) and close its card. Called when
+   * the picker times out, when the user moves on to something else, and before
+   * any other slash command (/stop, /reset, …) so a forgotten picker can never
+   * keep swallowing the chat's messages.
+   */
+  async cancel(chatId: string, reason: string): Promise<void> {
+    const pending = this.pending.get(chatId);
+    if (!pending) return;
+    this.pending.delete(chatId);
+    this.deps.logger.info({ chatId, command: pending.command, reason }, 'MessageBridge: slash picker cancelled');
+    try {
+      await this.deps.finalizeQuestionCard(pending.cardMessageId, {
+        status: 'complete',
+        userPrompt: pending.command,
+        responseText: `已取消选择（${reason}）。需要的话重新发送 \`${pending.command}\`。`,
+        toolCalls: [],
+      });
+    } catch (err: any) {
+      this.deps.logger.warn({ chatId, err: err?.message }, 'MessageBridge: failed to close cancelled slash picker card');
+    }
   }
 
   async tryHandleReply(msg: IncomingMessage): Promise<boolean> {
     const { chatId, text } = msg;
     const pending = this.pending.get(chatId);
     if (!pending) return false;
+
+    if (Date.now() - pending.openedAt > SLASH_PICKER_TTL_MS) {
+      await this.cancel(chatId, '超时未选择');
+      return false; // handle this message normally
+    }
 
     const trimmed = text.trim();
     let choice: string | undefined;
@@ -95,13 +128,34 @@ export class SlashPickerController {
     } else {
       const lower = trimmed.toLowerCase();
       choice = pending.options.find((o) => o.toLowerCase() === lower);
+      // /resume cards show only the first 8 chars of each session id — accept
+      // a unique prefix like that as a pick too.
+      if (!choice && lower.length >= 4) {
+        const byPrefix = pending.options.filter((o) => o.toLowerCase().startsWith(lower));
+        if (byPrefix.length === 1) choice = byPrefix[0];
+      }
     }
 
     if (!choice) {
-      await this.deps.sender.sendText(
-        chatId,
-        `请回复选项编号（1-${pending.options.length}）或选项名（${pending.options.join(' / ')}）。`,
-      );
+      // A bare number that's out of range is a mistyped pick — ask again.
+      // Anything else means the user has moved on: close the picker and let
+      // the message through instead of trapping the whole chat.
+      if (/^\d+$/.test(trimmed)) {
+        await this.deps.sender.sendText(
+          chatId,
+          `请回复选项编号（1-${pending.options.length}）或选项名（${pending.options.join(' / ')}）。`,
+        );
+        return true;
+      }
+      await this.cancel(chatId, '收到了其他消息');
+      return false;
+    }
+
+    if (pending.command === '/resume' && this.deps.isBusy(chatId)) {
+      // Resuming swaps the chat's executor; doing it mid-turn would kill the
+      // running turn, which then overwrites the resumed session id when it
+      // ends. Keep the picker open so the user can pick again after /stop.
+      await this.deps.sender.sendText(chatId, '当前有任务在运行，先发 /stop 停止它，或等它结束后再回复编号。');
       return true;
     }
 
@@ -197,6 +251,7 @@ export class SlashPickerController {
       command: '/resume',
       options: sessions.map((s) => s.sessionId),
       cardMessageId,
+      openedAt: Date.now(),
     });
     this.deps.logger.info({ chatId, count: sessions.length, cardMessageId }, 'MessageBridge: /resume picker card opened');
     return true;

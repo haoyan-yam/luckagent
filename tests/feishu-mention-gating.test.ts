@@ -218,6 +218,19 @@ describe('[design-note S] round context fetched on @', () => {
     expect(bad.received[0].text).toBe('[本轮历史拉取失败，需要材料请让用户重发]\n\n处理');
   });
 
+  it('commands are never wrapped in round context, even with earlier messages or a failing history API', async () => {
+    const chatId = fresh('oc');
+    const h = makeHandler({}, { [chatId]: [hist({ at: T0 - 60e3, content: { text: '早先的一条' } })] });
+    await h.handle(event({ chatId, chatType: 'group', mention: true, text: '/stop' }));
+    await h.handle(event({ chatId, chatType: 'group', mention: true, text: 'reset' }));
+    expect(h.received.map((m) => m.text)).toEqual(['/stop', 'reset']);
+    expect(h.listCalls).toHaveLength(0);
+
+    const bad = makeHandler({}, {}, { listFails: true });
+    await bad.handle(event({ chatId: fresh('oc'), chatType: 'group', mention: true, text: '/reset' }));
+    expect(bad.received[0].text).toBe('/reset');
+  });
+
   it('rich-text links keep their URL through the pipeline', async () => {
     const chatId = fresh('oc');
     const h = makeHandler({}, { [chatId]: [hist({ at: T0 - 50e3, type: 'post', content: { zh_cn: { title: '', content: [
@@ -282,5 +295,29 @@ describe('[design-note S] privateRequireMention config plumbing', () => {
     updateBot(cfgPath, 'demo', { privateRequireMention: '' });
     expect(entry().privateRequireMention).toBeUndefined();
     expect(entry().groupNoMention).toBe(true);
+  });
+});
+
+describe('dedup is per bot — two bots in one process, one group', () => {
+  it('a message only @B is still delivered to B after A saw (and ignored) the same message_id', async () => {
+    const b = makeHandler({ name: 'bot-b' } as Partial<BotConfig>);
+    const aReceived: IncomingMessage[] = [];
+    const a = createReceiveHandler(
+      { name: 'bot-a', feishu: { appId: 'a2', appSecret: 'b2' } } as BotConfig,
+      logger, (m) => aReceived.push(m), 'ou_bot_a', { sendText: async () => {}, getChatMemberCount: async () => 5, listMessages: async () => ({ items: [], hasMore: false }) } as any,
+    );
+    const ev = event({ chatId: fresh('oc'), chatType: 'group', mention: true, text: 'hi B' });
+    await a(ev); // A is not the one @-mentioned → ignored
+    await b.handle(ev);     // same message_id, B's own copy
+    expect(aReceived).toHaveLength(0);
+    expect(b.received).toHaveLength(1);
+  });
+
+  it('a redelivery to the same bot is still dropped', async () => {
+    const h = makeHandler({ name: 'bot-c' } as Partial<BotConfig>);
+    const ev = event({ chatId: fresh('oc'), chatType: 'group', mention: true, text: 'once' });
+    await h.handle(ev);
+    await h.handle(ev);
+    expect(h.received).toHaveLength(1);
   });
 });

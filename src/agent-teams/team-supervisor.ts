@@ -348,6 +348,15 @@ export class AgentTeamSupervisor {
       this.setAgentIdleIfNoRunningRuns(teamName, agent.name);
       this.inFlightRuns.delete(run.id);
       this.maybeEmitIdleDigest(teamName);
+      if (isolatedSession) {
+        // An isolated run's chatId is unique to this run and never reused, so
+        // its persistent executor would otherwise sit in the bot's pool until
+        // the idle timeout — a few parallel team runs fill the pool. Its
+        // session isn't kept either (see setAgentSessionId above).
+        await bot.bridge.releaseChatExecutor(chatId, 'team-run-finished').catch((err: any) => {
+          this.logger.warn({ err: err?.message, teamName, agentName: agent.name, runId: run.id }, 'failed to release isolated team-run executor');
+        });
+      }
     }
   }
 

@@ -749,6 +749,13 @@ export class PersistentClaudeExecutor extends EventEmitter {
   getSessionId(): string | undefined { return this.sessionId; }
   getState(): ExecutorState { return this.state; }
   hasActiveTurn(): boolean { return this.activeTurn !== null; }
+
+  /**
+   * True while a turn is running or the session is blocked on a user answer
+   * (AskUserQuestion / plan approval) — i.e. shutting it down would lose
+   * work the user is waiting on. Used by the registry to pick LRU victims.
+   */
+  isBusy(): boolean { return this.activeTurn !== null || this.pendingQuestionResolvers.size > 0; }
   getLastActivityAt(): number { return this.lastActivityAt; }
 
   // ── Internals ─────────────────────────────────────────────────────────────

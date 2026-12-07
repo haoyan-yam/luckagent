@@ -29,10 +29,10 @@ const memberCountCache = new Map<string, { count: number; ts: number }>();
 // (at-least-once) when the handler is slow to respond — e.g. a long-running task
 // or media download — so without dedup the same message gets processed repeatedly.
 const PROCESSED_MSG_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const processedMessages = new Map<string, number>(); // messageId -> ts
+const processedMessages = new Map<string, number>(); // `<bot>:<messageId>` -> ts
 
-/** Returns true if this messageId was already seen (and records it otherwise). */
-function isDuplicateMessage(messageId: string): boolean {
+/** Returns true if this key (`<bot>:<messageId>`) was already seen (and records it otherwise). */
+function isDuplicateMessage(key: string): boolean {
   const now = Date.now();
   // Opportunistic cleanup of stale entries
   if (processedMessages.size > 500) {
@@ -40,9 +40,9 @@ function isDuplicateMessage(messageId: string): boolean {
       if (now - ts > PROCESSED_MSG_TTL_MS) processedMessages.delete(id);
     }
   }
-  const seen = processedMessages.get(messageId);
+  const seen = processedMessages.get(key);
   if (seen !== undefined && now - seen < PROCESSED_MSG_TTL_MS) return true;
-  processedMessages.set(messageId, now);
+  processedMessages.set(key, now);
   return false;
 }
 
@@ -64,7 +64,8 @@ async function isPrivateLikeGroup(chatId: string, sender: MessageSender): Promis
  * The im.message.receive_v1 handler as a standalone factory. Exported so the
  * reconnect BACKFILL can replay REST-fetched messages through the exact same
  * pipeline (dedupe/@-gating/media parsing) that live WebSocket events use —
- * the module-level processedMessages cache makes double-delivery safe.
+ * the module-level processedMessages cache (keyed per bot) makes
+ * double-delivery safe.
  */
 export function createReceiveHandler(
   config: BotConfig,
@@ -105,7 +106,11 @@ export function createReceiveHandler(
 
         // Dedup: Feishu retries delivery if we respond slowly (e.g. during a
         // long task). Mark this messageId as seen up-front so retries are dropped.
-        if (messageId && isDuplicateMessage(messageId)) {
+        // Keyed per bot: every bot in this process receives its OWN copy of a
+        // group message (same message_id). A shared key would let the bot that
+        // saw it first — even one that then ignores it for lack of an @ —
+        // swallow the copy meant for the bot that was actually @-mentioned.
+        if (messageId && isDuplicateMessage(`${config.name}:${messageId}`)) {
           logger.debug({ messageId, msgType }, 'Duplicate message delivery ignored');
           return;
         }
@@ -247,7 +252,13 @@ export function createReceiveHandler(
         // messages are pulled. Not fetched when the message got through without an
         // @ (groupNoMention / private-like group / switch off) — nothing accumulates
         // there. Any failure degrades to one note in the prompt; never blocks.
-        if (requireMention && botMentioned && messageSender) {
+        // A command (`@bot /stop`, `@bot reset`) is NOT wrapped: the bridge
+        // recognises commands by the message starting with `/` (or being
+        // exactly `reset`), and prepending earlier round text would turn a
+        // /stop into an ordinary queued message while the runaway task runs on.
+        const trimmedTrigger = text.trim();
+        const isCommand = trimmedTrigger.startsWith('/') || trimmedTrigger.toLowerCase() === 'reset';
+        if (requireMention && botMentioned && messageSender && !isCommand) {
           const triggerTimeMs = Number(message.create_time) || Date.now();
           const round: RoundContext = await fetchRoundContext(
             (c, st, et, pt) => messageSender.listMessages(c, st, et, pt),

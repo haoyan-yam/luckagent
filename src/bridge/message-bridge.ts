@@ -1852,12 +1852,15 @@ export class MessageBridge {
     // an exact bare "reset" as /reset so it can abort a running PTY turn and
     // clear the session instead of being queued behind the old task.
     if (text.trim().toLowerCase() === 'reset') {
+      await this.slashPickers.cancel(chatId, '收到了其他命令');
       await this.commandHandler.handle({ ...msg, text: '/reset' });
       return;
     }
 
     // Handle commands (always allowed, even during pending questions)
     if (text.startsWith('/')) {
+      // Any command supersedes an open picker (a bare /resume re-opens it).
+      await this.slashPickers.cancel(chatId, '收到了其他命令');
       // Bare client-side slash commands (no argument) that we surface as a
       // selectable Feishu picker card instead of passing the argless command
       // through to the TUI (which would just open an autocomplete menu).
@@ -1870,8 +1873,11 @@ export class MessageBridge {
       // across turns. The actual goal mechanism still runs inside Claude Code.
       this.mirrorGoalCommand(chatId, text);
 
-      // Unrecognized /xxx command — pass through to Claude
-      if (this.runningTasks.has(chatId)) {
+      // Unrecognized /xxx command — pass through to Claude. isBusy, not just
+      // runningTasks: a turn that is still being admitted (downloading media,
+      // sending the thinking card) or winding down after /stop must not get a
+      // second, concurrent turn on the same session.
+      if (this.isBusy(chatId)) {
         await this.sender.sendTextNotice(
           chatId,
           '⏳ Task In Progress',

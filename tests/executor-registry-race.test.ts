@@ -26,6 +26,7 @@ interface FakeExecutor {
   getLastActivityAt: () => number;
   getSessionId: () => string | undefined;
   hasActiveTurn: () => boolean;
+  isBusy: () => boolean;
   start: () => Promise<void>;
   once: (event: string, cb: () => void) => void;
 }
@@ -37,6 +38,7 @@ function makeFakeExecutor(opts: { shutdownPromise: Promise<void>; id: string }):
     getLastActivityAt: () => Date.now(),
     getSessionId: () => undefined,
     hasActiveTurn: () => false,
+    isBusy: () => false,
     start: async () => {},
     once: () => {},
   } as FakeExecutor;
