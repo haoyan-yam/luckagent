@@ -28,7 +28,10 @@ const memberCountCache = new Map<string, { count: number; ts: number }>();
 // Dedup cache for already-processed message ids. Feishu retries webhook delivery
 // (at-least-once) when the handler is slow to respond — e.g. a long-running task
 // or media download — so without dedup the same message gets processed repeatedly.
-const PROCESSED_MSG_TTL_MS = 10 * 60 * 1000; // 10 minutes
+// Must outlive the reconnect backfill window (backfill.ts MAX_WINDOW_MS + pad,
+// ~31 min): a message handled just before a disconnect is listed again by the
+// sweep, and only this cache stops it from running a second time.
+export const PROCESSED_MSG_TTL_MS = 45 * 60 * 1000;
 const processedMessages = new Map<string, number>(); // `<bot>:<messageId>` -> ts
 
 /** Returns true if this key (`<bot>:<messageId>`) was already seen (and records it otherwise). */

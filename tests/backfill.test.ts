@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { restItemToEvent, shouldReplay } from '../src/feishu/backfill.js';
+import { MAX_WINDOW_MS, WINDOW_PAD_MS, restItemToEvent, shouldReplay } from '../src/feishu/backfill.js';
+import { PROCESSED_MSG_TTL_MS } from '../src/feishu/event-handler.js';
 
 describe('shouldReplay', () => {
   const base = { message_id: 'om_1', msg_type: 'file', sender: { id: 'ou_1', id_type: 'open_id', sender_type: 'user' } };
@@ -27,5 +28,11 @@ describe('restItemToEvent', () => {
     expect(ev.message.mentions[0].id.open_id).toBe('ou_bot');
     expect(ev.sender.sender_id.open_id).toBe('ou_9');
     expect((restItemToEvent({}, 'p2p') as any).message.chat_type).toBe('p2p');
+  });
+});
+
+describe('backfill vs dedup', () => {
+  it('the dedup cache outlives the widest backfill window, so a swept message that was already handled is dropped', () => {
+    expect(PROCESSED_MSG_TTL_MS).toBeGreaterThan(MAX_WINDOW_MS + WINDOW_PAD_MS);
   });
 });

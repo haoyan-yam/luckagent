@@ -53,6 +53,12 @@ export class CommandHandler {
      * so the notice tells the user they will run next.
      */
     private countScheduledQueued: (chatId: string) => number = () => 0,
+    /**
+     * Abort an in-flight continuation burst (the agent writing up a finished
+     * background task). Returns true if one was running. /stop uses it when
+     * no user task is running.
+     */
+    private stopContinuation: (chatId: string) => boolean = () => false,
   ) {}
 
   private keptScheduledNote(chatId: string): string {
@@ -164,6 +170,12 @@ export class CommandHandler {
           const body = cleared > 0
             ? `Current task aborted. Discarded **${cleared}** queued message${cleared === 1 ? '' : 's'}.`
             : 'Current task has been aborted.';
+          await this.sender.sendTextNotice(chatId, '🛑 Stopped', body + this.keptScheduledNote(chatId), 'orange');
+        } else if (this.stopContinuation(chatId)) {
+          this.audit.log({ event: 'task_stopped', botName: this.config.name, chatId, userId, meta: { continuation: true, clearedQueue: cleared } });
+          const body = cleared > 0
+            ? `Background follow-up aborted. Discarded **${cleared}** queued message${cleared === 1 ? '' : 's'}.`
+            : 'Background follow-up has been aborted.';
           await this.sender.sendTextNotice(chatId, '🛑 Stopped', body + this.keptScheduledNote(chatId), 'orange');
         } else if (cleared > 0) {
           // No running task but queued messages existed — clear them too.

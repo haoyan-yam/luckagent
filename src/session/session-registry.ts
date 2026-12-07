@@ -68,7 +68,9 @@ export class SessionRegistry {
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_bot_name ON sessions(bot_name);
       CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(chat_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_chat_id_unique ON sessions(chat_id);
+      -- One record per (bot, chat): several bots can share a Feishu group.
+      DROP INDEX IF EXISTS idx_sessions_chat_id_unique;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_bot_chat_unique ON sessions(bot_name, chat_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
 
       CREATE TABLE IF NOT EXISTS session_links (
@@ -122,8 +124,8 @@ export class SessionRegistry {
     const platform = SessionRegistry.detectPlatform(chatId);
     const now = Date.now();
 
-    // Check if session exists for this chatId
-    let session = this.findByChatId(chatId);
+    // Check if this bot already has a session for this chatId
+    let session = this.findByChatId(chatId, botName);
 
     if (session) {
       // Update existing session
@@ -135,33 +137,19 @@ export class SessionRegistry {
         params.push(claudeSessionId);
       }
 
-      params.push(chatId);
-      this.db.prepare(`UPDATE sessions SET ${updates.join(', ')} WHERE chat_id = ?`).run(...params);
-
-      // Also check session_links for linked chatIds
-      const linkRow = this.db.prepare('SELECT session_id FROM session_links WHERE chat_id = ?').get(chatId) as any;
-      if (linkRow) {
-        this.db.prepare('UPDATE sessions SET updated_at = ?, claude_session_id = COALESCE(?, claude_session_id) WHERE id = ?')
-          .run(now, claudeSessionId || null, linkRow.session_id);
-        session = this.getSession(linkRow.session_id)!;
-      }
+      // session is either this bot's own record for the chat or the one the
+      // chat is linked to — update that record (by id, never by bare chat_id).
+      params.push(session.id);
+      this.db.prepare(`UPDATE sessions SET ${updates.join(', ')} WHERE id = ?`).run(...params);
     } else {
-      // Check if this chatId is a linked chatId
-      const linkRow = this.db.prepare('SELECT session_id FROM session_links WHERE chat_id = ?').get(chatId) as any;
-      if (linkRow) {
-        this.db.prepare('UPDATE sessions SET updated_at = ?, claude_session_id = COALESCE(?, claude_session_id) WHERE id = ?')
-          .run(now, claudeSessionId || null, linkRow.session_id);
-        session = this.getSession(linkRow.session_id)!;
-      } else {
-        // Create new session
-        const id = crypto.randomUUID();
-        const title = prompt.slice(0, 60).replace(/\n/g, ' ');
-        this.db.prepare(`
-          INSERT INTO sessions (id, bot_name, claude_session_id, working_directory, title, platform, chat_id, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(id, botName, claudeSessionId || null, workingDirectory, title, platform, chatId, now, now);
-        session = { id, botName, claudeSessionId, workingDirectory, title, platform, chatId, createdAt: now, updatedAt: now };
-      }
+      // Create new session
+      const id = crypto.randomUUID();
+      const title = prompt.slice(0, 60).replace(/\n/g, ' ');
+      this.db.prepare(`
+        INSERT INTO sessions (id, bot_name, claude_session_id, working_directory, title, platform, chat_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, botName, claudeSessionId || null, workingDirectory, title, platform, chatId, now, now);
+      session = { id, botName, claudeSessionId, workingDirectory, title, platform, chatId, createdAt: now, updatedAt: now };
     }
 
     // Add messages
@@ -222,16 +210,23 @@ export class SessionRegistry {
     return row ? this.mapRow(row) : null;
   }
 
-  /** Find a session by its chatId (primary or linked). */
-  findByChatId(chatId: string): SessionRecord | null {
-    // Check primary chatId
-    const row = this.db.prepare('SELECT * FROM sessions WHERE chat_id = ?').get(chatId) as any;
+  /**
+   * Find a session by its chatId (primary or linked). Pass botName whenever the
+   * caller is a bot: several bots can sit in one group, and each keeps its own
+   * record — without it the newest match of any bot is returned.
+   */
+  findByChatId(chatId: string, botName?: string): SessionRecord | null {
+    const row = (botName === undefined
+      ? this.db.prepare('SELECT * FROM sessions WHERE chat_id = ? ORDER BY updated_at DESC').get(chatId)
+      : this.db.prepare('SELECT * FROM sessions WHERE chat_id = ? AND bot_name = ?').get(chatId, botName)) as any;
     if (row) return this.mapRow(row);
 
-    // Check linked chatIds
-    const link = this.db.prepare('SELECT session_id FROM session_links WHERE chat_id = ?').get(chatId) as any;
-    if (link) return this.getSession(link.session_id);
-
+    // Linked chatIds (a chat attached to an existing session)
+    const links = this.db.prepare('SELECT session_id FROM session_links WHERE chat_id = ? ORDER BY linked_at DESC').all(chatId) as any[];
+    for (const link of links) {
+      const s = this.getSession(link.session_id);
+      if (s && (botName === undefined || s.botName === botName)) return s;
+    }
     return null;
   }
 

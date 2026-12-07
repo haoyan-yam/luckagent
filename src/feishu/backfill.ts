@@ -14,8 +14,8 @@ import type { Logger } from '../utils/logger.js';
 const MSG_TYPES = new Set(['text', 'post', 'image', 'file']);
 const MAX_CHAT_PAGES = 2; // ≤100 chats
 const MAX_REPLAY_TOTAL = 200;
-const MAX_WINDOW_MS = 30 * 60 * 1000;
-const WINDOW_PAD_MS = 60 * 1000;
+export const MAX_WINDOW_MS = 30 * 60 * 1000;
+export const WINDOW_PAD_MS = 60 * 1000;
 
 interface RestMention { key?: string; id?: string; name?: string; }
 interface RestMessageItem {

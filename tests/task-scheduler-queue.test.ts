@@ -447,7 +447,7 @@ describe('restart', () => {
     s.destroy();
   });
 
-  it('recurring children are never resumed as one-time tasks; a mid-run child is reported', async () => {
+  it('recurring children queued at restart are resumed (they never started); a mid-run child is reported, not re-run', async () => {
     const { fake, sender, make } = setup();
     const rec = (id: string, child: string) => ({
       id, botName: 'b', chatId: 'c', prompt: 'daily', cronExpr: '0 11 * * *', timezone: 'Asia/Shanghai',
@@ -463,13 +463,14 @@ describe('restart', () => {
     });
     const s = make();
     await vi.advanceTimersByTimeAsync(10);
-    expect(fake.bridge.enqueueScheduledTask).not.toHaveBeenCalled();
+    // cw (waiting) and cp (pending) resume; ce (was executing) is only reported.
+    expect(fake.bridge.enqueueScheduledTask).toHaveBeenCalledTimes(2);
     expect(sender.sendTextNotice).toHaveBeenCalledTimes(1);
     expect(sender.sendTextNotice.mock.calls[0][2]).toContain('舆情日报');
-    expect(s.listRecurringTasks().every((r) => r.currentChildId === undefined)).toBe(true);
+    expect(s.listRecurringTasks().find((r) => r.id === 'r3')!.currentChildId).toBeUndefined();
     // next occurrences are armed
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(fake.bridge.enqueueScheduledTask).toHaveBeenCalledTimes(3);
+    expect(fake.bridge.enqueueScheduledTask).toHaveBeenCalledTimes(5);
     s.destroy();
   });
 

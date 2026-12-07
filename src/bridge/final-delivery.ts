@@ -6,6 +6,11 @@ import type { Logger } from '../utils/logger.js';
 import type { IMessageSender } from './message-sender.interface.js';
 import { FINAL_CARD_BASE_DELAY_MS, FINAL_CARD_RETRIES } from './bridge-constants.js';
 import { createVoiceReplyOpus } from './voice-reply.js';
+import { splitByBytes } from '../feishu/card-builder-utils.js';
+
+/** Feishu text messages allow ~150 KB; stay well under and keep chunks readable. */
+const TEXT_FALLBACK_CHUNK_BYTES = 12000;
+const TEXT_FALLBACK_MAX_CHUNKS = 10;
 
 export async function sendFinalCardWithRetry(opts: {
   sender: IMessageSender;
@@ -38,13 +43,19 @@ export async function sendFinalCardWithRetry(opts: {
   if (chatId) {
     logger.error({ messageId, chatId }, 'All final card retries failed, sending text fallback');
     const statusEmoji = state.status === 'complete' ? '✅' : '❌';
-    const summary = state.responseText
-      ? state.responseText.slice(0, 2000)
-      : state.errorMessage || 'Task finished';
-    try {
-      await sender.sendText(chatId, `${statusEmoji} ${summary}`);
-    } catch {
-      // Last resort failed; the card path already logged the delivery failure.
+    const body = state.responseText || state.errorMessage || 'Task finished';
+    // Deliver the whole reply, not just its first 2000 characters — this path
+    // is hit precisely when the reply was too big for a card.
+    const chunks = splitByBytes(body, TEXT_FALLBACK_CHUNK_BYTES).slice(0, TEXT_FALLBACK_MAX_CHUNKS);
+    for (let i = 0; i < chunks.length; i++) {
+      const prefix = i === 0 ? `${statusEmoji} ` : '';
+      const suffix = chunks.length > 1 ? `\n\n（${i + 1}/${chunks.length}）` : '';
+      try {
+        await sender.sendText(chatId, `${prefix}${chunks[i]}${suffix}`);
+      } catch {
+        // Last resort failed; the card path already logged the delivery failure.
+        break;
+      }
     }
   }
 }

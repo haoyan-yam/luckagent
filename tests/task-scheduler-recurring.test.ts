@@ -323,6 +323,46 @@ describe('TaskScheduler - Recurring Tasks', () => {
     scheduler2.destroy();
   });
 
+  it('an occurrence still queued at restart is resumed (newest only), not silently dropped', async () => {
+    fs.mkdirSync(PERSIST_DIR, { recursive: true });
+    const now = Date.now();
+    const recurring = { id: 'r1', botName: 'b', chatId: 'c', prompt: '日报', cronExpr: '0 9 * * *', timezone: 'Asia/Shanghai',
+      sendCards: true, status: 'active', createdAt: now - 86_400_000, nextExecuteAt: now + 3_600_000, currentChildId: 'child-new' };
+    const child = (id: string, at: number, status: string) => ({ id, botName: 'b', chatId: 'c', prompt: '日报', executeAt: at,
+      sendCards: true, status, createdAt: at, retryCount: 0, parentRecurringId: 'r1', waitingSince: at });
+    fs.writeFileSync(PERSIST_FILE, JSON.stringify({
+      tasks: [child('child-old', now - 7_200_000, 'waiting'), child('child-new', now - 600_000, 'waiting')],
+      recurringTasks: [recurring],
+    }));
+    const registry = createMockRegistry();
+    const logger = createMockLogger();
+    const scheduler = new TaskScheduler(registry, logger);
+    await vi.advanceTimersByTimeAsync(1);
+    const enqueue = (registry.get('b') as any).bridge.enqueueScheduledTask;
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    const resumed = vi.mocked(logger.info).mock.calls
+      .filter((c: any[]) => /queued at restart/.test(String(c[1])))
+      .map((c: any[]) => c[0].childId);
+    expect(resumed).toEqual(['child-new']);
+    scheduler.destroy();
+  });
+
+  it('a queued occurrence of a paused recurring task is not resumed', async () => {
+    fs.mkdirSync(PERSIST_DIR, { recursive: true });
+    const now = Date.now();
+    fs.writeFileSync(PERSIST_FILE, JSON.stringify({
+      tasks: [{ id: 'ch', botName: 'b', chatId: 'c', prompt: 'p', executeAt: now - 1000, sendCards: true, status: 'waiting',
+        createdAt: now, retryCount: 0, parentRecurringId: 'r2' }],
+      recurringTasks: [{ id: 'r2', botName: 'b', chatId: 'c', prompt: 'p', cronExpr: '0 9 * * *', timezone: 'Asia/Shanghai',
+        sendCards: true, status: 'paused', createdAt: now }],
+    }));
+    const registry = createMockRegistry();
+    const scheduler = new TaskScheduler(registry, createMockLogger());
+    await vi.advanceTimersByTimeAsync(1);
+    expect((registry.get('b') as any).bridge.enqueueScheduledTask).not.toHaveBeenCalled();
+    scheduler.destroy();
+  });
+
   it('backward-compatible: loads old array format persist file', () => {
     // Write old-format persist file (plain array)
     fs.mkdirSync(PERSIST_DIR, { recursive: true });

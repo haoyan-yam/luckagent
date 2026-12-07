@@ -1,8 +1,18 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 // Pin the test timezone so date/day-boundary tests don't depend on the host
 // zone (the dev machine may be in the US). Workers inherit this env.
 process.env.TZ = 'Asia/Shanghai';
+
+// SessionManager persists to SESSION_STORE_DIR (default ~/.luckagent). Any
+// test that builds a MessageBridge would otherwise write sessions-<bot>.json
+// into the real data dir of the machine running the tests.
+if (!process.env.SESSION_STORE_DIR) {
+  process.env.SESSION_STORE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'luckagent-test-sessions-'));
+}
 
 export default defineConfig({
   test: {

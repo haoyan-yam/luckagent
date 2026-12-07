@@ -307,8 +307,11 @@ export class MessageBridge {
    */
   private continuationTasks = new Map<string, {
     abortController: AbortController;
+    /** '' until the card is sent — the entry is registered first so the chat counts as busy at once. */
     cardMessageId: string;
     turnId: string;
+    /** Ends the continuation's stream (interrupts the burst) — used by /stop. */
+    finish: () => void;
   }>();
   /**
    * AskUserQuestion calls that fired between turns (no activeTurn in the
@@ -384,6 +387,7 @@ export class MessageBridge {
       (chatId) => this.listSessionsForChat(chatId),
       (chatId, sessionId) => this.applyResume(chatId, sessionId),
       (chatId) => this.scheduledQueueCount(chatId),
+      (chatId) => this.stopChatTask(chatId),
     );
 
     this.outputHandler = new OutputHandler(logger, sender, this.outputsManager);
@@ -566,7 +570,10 @@ export class MessageBridge {
   }
 
   isBusy(chatId: string): boolean {
-    return this.runningTasks.has(chatId) || this.admitting.has(chatId);
+    // A continuation burst holds the persistent executor's only turn slot, so
+    // a user turn started now would fail with "turn … is in flight". Queue it
+    // instead; handleContinuationTurn drains the queue when the burst ends.
+    return this.runningTasks.has(chatId) || this.admitting.has(chatId) || this.continuationTasks.has(chatId);
   }
 
   /** Return info about all currently running tasks (for team status display). */
@@ -678,7 +685,14 @@ export class MessageBridge {
 
   /** Stop a running task for the given chatId. Returns true if a task was stopped. */
   stopChatTask(chatId: string): boolean {
-    if (!this.runningTasks.has(chatId)) return false;
+    if (!this.runningTasks.has(chatId)) {
+      const cont = this.continuationTasks.get(chatId);
+      if (!cont) return false;
+      this.logger.info({ chatId }, 'MessageBridge: /stop aborts the in-flight continuation burst');
+      cont.abortController.abort();
+      try { cont.finish(); } catch { /* ignore */ }
+      return true;
+    }
     this.stopTask(chatId);
     return true;
   }
@@ -1365,20 +1379,35 @@ export class MessageBridge {
       goalCondition: activeGoal,
     };
 
-    const messageId = await this.sender.sendCard(chatId, initialState);
+    // Register before the first await: the executor's turn slot is already
+    // taken, so a user message arriving now must queue, not start a turn.
+    const entry = {
+      abortController,
+      cardMessageId: '',
+      turnId: (handle as unknown as { turnId?: string }).turnId ?? 'continuation',
+      finish: () => handle.finish(),
+    };
+    this.continuationTasks.set(chatId, entry);
+    const releaseSlot = () => {
+      if (this.continuationTasks.get(chatId) === entry) this.continuationTasks.delete(chatId);
+      if (!this.isBusy(chatId)) this.processQueue(chatId);
+    };
+
+    let messageId: string | undefined;
+    try {
+      messageId = await this.sender.sendCard(chatId, initialState);
+    } catch (err) {
+      this.logger.warn({ err, chatId }, 'MessageBridge: continuation initial card threw');
+    }
     if (!messageId) {
       this.logger.warn({ chatId }, 'MessageBridge: failed to send continuation initial card');
       // Drain stream so the SDK turn still completes cleanly
       try { for await (const _msg of handle.stream) { /* drop */ } } catch { /* ignore */ }
       try { handle.finish(); } catch { /* ignore */ }
+      releaseSlot();
       return;
     }
-
-    this.continuationTasks.set(chatId, {
-      abortController,
-      cardMessageId: messageId,
-      turnId: (handle as unknown as { turnId?: string }).turnId ?? 'continuation',
-    });
+    entry.cardMessageId = messageId;
     this.logger.info({ chatId, messageId }, 'MessageBridge: continuation card opened');
 
     let lastState: CardState = initialState;
@@ -1481,10 +1510,8 @@ export class MessageBridge {
       try { await this.sendFinalCard(messageId, errorState, chatId); } catch { /* ignore */ }
     } finally {
       try { handle.finish(); } catch { /* ignore */ }
-      if (this.continuationTasks.get(chatId)?.cardMessageId === messageId) {
-        this.continuationTasks.delete(chatId);
-      }
       try { this.outputsManager.cleanup(outputsDir); } catch { /* ignore */ }
+      releaseSlot();
     }
   }
 
@@ -2813,6 +2840,9 @@ export class MessageBridge {
         });
         executionHandle.finish();
         runningTask.executionHandle = retryHandle;
+        // Timeout / idle timers and the finally block act on `executionHandle`;
+        // point them at the live retry handle, not the finished one.
+        executionHandle = retryHandle;
 
         for await (const message of retryHandle.stream) {
           if (abortController.signal.aborted) break;
@@ -2840,6 +2870,9 @@ export class MessageBridge {
         });
         executionHandle.finish();
         runningTask.executionHandle = retryHandle;
+        // Timeout / idle timers and the finally block act on `executionHandle`;
+        // point them at the live retry handle, not the finished one.
+        executionHandle = retryHandle;
 
         for await (const message of retryHandle.stream) {
           if (abortController.signal.aborted) break;
@@ -2917,6 +2950,9 @@ export class MessageBridge {
           });
           executionHandle.finish();
           runningTask.executionHandle = retryHandle;
+          // Timeout / idle timers and the finally block act on `executionHandle`;
+          // point them at the live retry handle, not the finished one.
+          executionHandle = retryHandle;
 
           for await (const message of retryHandle.stream) {
             if (abortController.signal.aborted) break;
@@ -3264,6 +3300,9 @@ export class MessageBridge {
         });
         executionHandle.finish();
         runningTask.executionHandle = retryHandle;
+        // Timeout / idle timers and the finally block act on `executionHandle`;
+        // point them at the live retry handle, not the finished one.
+        executionHandle = retryHandle;
 
         for await (const message of retryHandle.stream) {
           if (abortController.signal.aborted) break;
@@ -3344,6 +3383,9 @@ export class MessageBridge {
           });
           executionHandle.finish();
           runningTask.executionHandle = retryHandle;
+          // Timeout / idle timers and the finally block act on `executionHandle`;
+          // point them at the live retry handle, not the finished one.
+          executionHandle = retryHandle;
 
           for await (const message of retryHandle.stream) {
             if (abortController.signal.aborted) break;
@@ -3528,7 +3570,7 @@ export class MessageBridge {
   private buildHandoffReminder(chatId: string, idleMs: number, reason?: string, contextTokens?: number): string | undefined {
     if (!this.sessionRegistry) return undefined;
     try {
-      const record = this.sessionRegistry.findByChatId(chatId);
+      const record = this.sessionRegistry.findByChatId(chatId, this.config.name);
       if (!record) return undefined;
       const turns: HandoffTurn[] = this.sessionRegistry
         .getMessages(record.id)

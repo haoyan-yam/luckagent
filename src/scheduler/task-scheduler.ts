@@ -661,6 +661,8 @@ export class TaskScheduler {
 
       const toResume: ScheduledTask[] = [];
       const interrupted: ScheduledTask[] = [];
+      /** Recurring occurrences that were queued (never started) at shutdown. */
+      const queuedChildren: ScheduledTask[] = [];
 
       // Restore one-time tasks
       for (const task of taskList) {
@@ -668,13 +670,16 @@ export class TaskScheduler {
           this.logger.warn({ task }, 'Skipping malformed scheduled task entry');
           continue;
         }
-        // Recurring children are never resumed as standalone tasks — the next
-        // cron occurrence covers them (no catch-up). A child that was mid-run
-        // is reported like any interrupted task.
+        // Recurring children: one that was mid-run is reported like any
+        // interrupted task (not re-run). One still queued behind a busy chat
+        // never started — it is resumed below if its recurring task is still
+        // active, otherwise e.g. a daily report queued at restart just vanished.
         if (task.parentRecurringId) {
           if (task.status === 'executing' && task.executeAt >= now - STALE_THRESHOLD_MS) {
             task.status = 'failed';
             interrupted.push(task);
+          } else if ((task.status === 'waiting' || task.status === 'pending') && task.executeAt >= now - STALE_THRESHOLD_MS) {
+            queuedChildren.push(task);
           }
           continue;
         }
@@ -725,6 +730,20 @@ export class TaskScheduler {
             this.logger.error({ err, recurringId: recurring.id, cronExpr: recurring.cronExpr, timezone: recurring.timezone }, 'Could not schedule recurring task after restart — kept, but it will not fire until fixed');
           }
         }
+      }
+
+      // Resume queued occurrences — at most the newest one per recurring task
+      // (same rule as fireRecurringInstance: a newer occurrence supersedes).
+      queuedChildren.sort((a, b) => b.executeAt - a.executeAt);
+      for (const child of queuedChildren) {
+        const parent = this.recurringTasks.get(child.parentRecurringId!);
+        if (!parent || parent.status !== 'active' || parent.currentChildId) continue;
+        child.status = 'waiting';
+        child.waitingSince ??= child.executeAt;
+        parent.currentChildId = child.id;
+        this.tasks.set(child.id, child);
+        toResume.push(child);
+        this.logger.info({ recurringId: parent.id, childId: child.id }, 'Recurring task: resuming an occurrence that was queued at restart');
       }
 
       if (toResume.length > 0 || interrupted.length > 0) {

@@ -82,6 +82,13 @@ export function formatBackgroundSection(
 
 /** Hard character limit for response text sent to Feishu. */
 export const MAX_CONTENT_LENGTH = 28000;
+/**
+ * Byte budget for the response text. Feishu caps the whole card request at
+ * ~30 KB of UTF-8, and a CJK character is 3 bytes — 28000 Chinese characters
+ * is ~84 KB, so long Chinese replies failed to render at all. Leave room for
+ * the rest of the card (tool list, footer, team block).
+ */
+export const MAX_CONTENT_BYTES = 20000;
 
 /**
  * Truncate `text` to `max` characters, appending an ellipsis if shortened.
@@ -91,12 +98,66 @@ export function truncate(text: string, max: number): string {
   return text.slice(0, max) + '…';
 }
 
+/** Longest prefix of `text` within `maxBytes` UTF-8 bytes (never splits a character). */
+export function headBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) lo = mid; else hi = mid - 1;
+  }
+  // Don't end on a lone high surrogate.
+  const code = text.charCodeAt(lo - 1);
+  if (lo > 0 && code >= 0xd800 && code <= 0xdbff) lo--;
+  return text.slice(0, lo);
+}
+
+/** Longest suffix of `text` within `maxBytes` UTF-8 bytes. */
+export function tailBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (Buffer.byteLength(text.slice(mid), 'utf8') <= maxBytes) hi = mid; else lo = mid + 1;
+  }
+  const code = text.charCodeAt(lo);
+  if (lo < text.length && code >= 0xdc00 && code <= 0xdfff) lo++;
+  return text.slice(lo);
+}
+
 /**
- * Truncate response body to `MAX_CONTENT_LENGTH`, keeping the head and tail
- * so that both the opening and closing context are visible to the user.
+ * Truncate the response body to fit a Feishu card — by characters AND UTF-8
+ * bytes — keeping the head and tail so both the opening and closing context
+ * stay visible.
  */
 export function truncateContent(text: string): string {
-  if (text.length <= MAX_CONTENT_LENGTH) return text;
-  const half = Math.floor(MAX_CONTENT_LENGTH / 2) - 50;
-  return text.slice(0, half) + '\n\n... (content truncated) ...\n\n' + text.slice(-half);
+  if (text.length <= MAX_CONTENT_LENGTH && Buffer.byteLength(text, 'utf8') <= MAX_CONTENT_BYTES) return text;
+  const marker = '\n\n... (content truncated) ...\n\n';
+  const halfChars = Math.floor(MAX_CONTENT_LENGTH / 2) - 50;
+  const halfBytes = Math.floor((MAX_CONTENT_BYTES - Buffer.byteLength(marker, 'utf8')) / 2);
+  const head = headBytes(text.slice(0, halfChars), halfBytes);
+  const tail = tailBytes(text.slice(-halfChars), halfBytes);
+  return head + marker + tail;
+}
+
+/**
+ * Split `text` into chunks of at most `maxBytes` UTF-8 bytes, preferring line
+ * breaks — for the plain-text fallback when the final card can't be updated.
+ */
+export function splitByBytes(text: string, maxBytes: number): string[] {
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > 0) {
+    let piece = headBytes(rest, maxBytes);
+    if (piece.length < rest.length) {
+      const nl = piece.lastIndexOf('\n');
+      if (nl > piece.length / 2) piece = piece.slice(0, nl + 1);
+    }
+    if (piece.length === 0) piece = rest.slice(0, 1);
+    chunks.push(piece);
+    rest = rest.slice(piece.length);
+  }
+  return chunks;
 }
