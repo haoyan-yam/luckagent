@@ -25,7 +25,7 @@
   成功只表示认证与基础模型调用通过，不代表已经验证图片、工具调用或流式会话。
 - 每条连接的「禁用非必要流量」默认关闭。开启后禁用自动更新、遥测、错误上报等，也可能影响依赖远程功能开关的 Claude 功能。
   仅传给引用此连接的 bot，开启使用 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，关闭使用空字符串（不能用 `0`）。
-- 不论选哪条连接，bot 启动的 Claude Code 都关掉 claude.ai 账号连接器（`ENABLE_CLAUDEAI_MCP_SERVERS=false`，如 Claude Docs），并禁用飞书里用不上的工具：内置的 claude-artifacts 整组和 Artifact 系列工具（不受上面开关控制）、Workflow、SendFeedback、ReportFindings、ScheduleWakeup、ListAgents（AskUserQuestion 保留，桥接会转成飞书卡片）。本机 Claude 登录的 bot 原本会继承你账号的连接器，每轮多读约 2 万 token，还可能把客户资料发布到 claude.ai；你自己在终端或 claude.ai 使用不受影响。
+- 不论选哪条连接，bot 启动的 Claude Code 都关掉 claude.ai 账号连接器（`ENABLE_CLAUDEAI_MCP_SERVERS=false`，即 artifacts、Claude Docs），并禁用飞书里用不上的工具：Workflow、SendFeedback、ReportFindings、ScheduleWakeup、ListAgents（AskUserQuestion 保留，桥接会转成飞书卡片）。本机 Claude 登录的 bot 原本会继承你账号的连接器，每轮多读约 2 万 token，还可能把客户资料发布到 claude.ai；你自己在终端或 claude.ai 使用不受影响。
 - 列表分别展示已保存绑定与当前运行使用的 bot；顶部汇总当前运行接入，不包含会话临时切换。仍被全局默认或 bot 引用的连接不能删除。
 
 ## 默认连接与机器人选择
