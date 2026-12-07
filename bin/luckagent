@@ -89,7 +89,14 @@ _load_bridge_api_config() {
   fi
   LUCKAGENT_URL="${LUCKAGENT_URL:-${_api_url:-http://localhost:${_api_port:-9100}}}"
   _api_secret="${API_SECRET:-${_api_secret:-changeme}}"
-  LUCKAGENT_AUTH="Authorization: Bearer $_api_secret"
+  # Hand the secret to curl through a private header file (`-H @file`), not
+  # argv: command lines are visible to every local user via `ps`.
+  if [[ -z "${_LUCKAGENT_AUTH_FILE:-}" ]]; then
+    _LUCKAGENT_AUTH_FILE=$(umask 077 && mktemp "${TMPDIR:-/tmp}/luckagent-auth.XXXXXX")
+    trap 'rm -f "$_LUCKAGENT_AUTH_FILE"' EXIT
+  fi
+  printf 'Authorization: Bearer %s\n' "$_api_secret" > "$_LUCKAGENT_AUTH_FILE"
+  LUCKAGENT_AUTH="@$_LUCKAGENT_AUTH_FILE"
 }
 
 _json() {

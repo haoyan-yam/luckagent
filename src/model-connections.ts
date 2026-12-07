@@ -92,6 +92,11 @@ export function parseModelConnection(body: Record<string, unknown>, id: string, 
       throw new Error('API Key 格式不正确');
     }
     apiKey = body.apiKey;
+  } else if (apiKey && previous && new URL(previous.baseUrl).origin !== url.origin) {
+    // The saved key was issued for the old host. Carrying it over would let
+    // anyone with admin access re-point the connection and have "测试连接"
+    // (or a bot) send the key to a server of their choosing.
+    throw new Error('接口地址换了域名，请重新填写 API Key');
   }
   return { id, name, model, provider: provider as ConnectionProvider, ...(previous?.importedFrom ? { importedFrom: previous.importedFrom } : {}), baseUrl: url.toString().replace(/\/+$/, ''), disableNonessentialTraffic, ...(apiKey ? { apiKey } : {}) };
 }

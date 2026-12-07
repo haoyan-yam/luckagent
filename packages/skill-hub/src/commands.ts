@@ -43,6 +43,7 @@ interface SkillRecordSnippet {
 export async function cmdPublish(cfg: Config, args: ParsedArgs): Promise<void> {
   const name = args.positional[0];
   if (!name) throw new Error('publish: <skill name> required');
+  assertSkillName('publish', name);
 
   const from = typeof args.flags.from === 'string' ? args.flags.from : undefined;
   const mdFlag = typeof args.flags.md === 'string' ? args.flags.md : undefined;
@@ -76,9 +77,17 @@ export async function cmdPublish(cfg: Config, args: ParsedArgs): Promise<void> {
   print(body);
 }
 
+/** Same rule as luckagent-core: the name becomes a directory under .claude/skills. */
+function assertSkillName(cmd: string, name: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || name.includes('..')) {
+    throw new Error(`${cmd}: invalid skill name ${JSON.stringify(name)} (letters, digits, . _ - only)`);
+  }
+}
+
 export async function cmdInstall(cfg: Config, args: ParsedArgs): Promise<void> {
   const name = args.positional[0];
   if (!name) throw new Error('install: <skill name> required');
+  assertSkillName('install', name);
   const to = typeof args.flags.to === 'string' ? args.flags.to : path.join('.claude', 'skills', name);
 
   const record = await request<SkillRecordSnippet>(cfg, {

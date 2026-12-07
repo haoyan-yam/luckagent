@@ -78,6 +78,44 @@ export function isCrossVerifyRoute(method: string, url: string): boolean {
   return false;
 }
 
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function isLoopbackHostname(host: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(host.toLowerCase());
+}
+
+/**
+ * Only consulted when API_SECRET is empty (loopback-only, unauthenticated).
+ * Returns why a request looks like it came from another site, or null.
+ * - Host must be loopback: a rebinding domain (evil.test → 127.0.0.1) fails.
+ * - A browser Origin must be loopback too.
+ * - Writes must be JSON: text/plain / form bodies are the "simple" requests a
+ *   page can fire without a preflight; JSON forces one, which we never answer.
+ * CLI and bot callers (curl, fetch from Node) send no Origin and set JSON.
+ */
+export function unauthenticatedBrowserRisk(req: http.IncomingMessage): string | null {
+  const hostHeader = req.headers.host ?? '';
+  let hostname: string;
+  try { hostname = new URL(`http://${hostHeader}`).hostname; } catch { return 'bad_host'; }
+  if (hostHeader && !isLoopbackHostname(hostname)) return 'non_loopback_host';
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin !== 'null') {
+    let originHost: string;
+    try { originHost = new URL(origin).hostname; } catch { return 'bad_origin'; }
+    if (!isLoopbackHostname(originHost)) return 'cross_origin';
+  } else if (origin === 'null') {
+    return 'opaque_origin';
+  }
+  const method = (req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+    const len = Number(req.headers['content-length'] ?? 0);
+    const hasBody = len > 0 || req.headers['transfer-encoding'] !== undefined;
+    if (hasBody && !ct.startsWith('application/json')) return 'non_json_body';
+  }
+  return null;
+}
+
 export function startApiServer(options: ApiServerOptions): http.Server {
   const { port, secret, registry, scheduler, logger, botsConfigPath, docSync, feishuServiceClient, peerManager } = options;
   // Always bind loopback by default; exposing to the network requires an
@@ -195,6 +233,18 @@ export function startApiServer(options: ApiServerOptions): http.Server {
       if (decision) {
         res.setHeader('Retry-After', String(decision.retryAfterSec));
         jsonResponse(res, decision.status, { error: 'Too Many Requests', reason: decision.reason });
+        return;
+      }
+    }
+
+    // No secret = no auth gate, so the only thing between a web page the user
+    // happens to open and /api/talk is the browser. Refuse what a browser can
+    // send cross-site without a CORS preflight, and DNS-rebinding hosts.
+    if (!secret && !isHealthProbe) {
+      const reason = unauthenticatedBrowserRisk(req);
+      if (reason) {
+        logger.warn({ method, url, reason }, 'API: refused a cross-site request (API_SECRET is empty)');
+        jsonResponse(res, 403, { error: 'Forbidden', reason });
         return;
       }
     }

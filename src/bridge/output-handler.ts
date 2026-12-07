@@ -97,7 +97,7 @@ export class OutputHandler {
       try {
         // [design-note U] 记忆库出站闸门：发出前先检查，命中即删除（不发）并记下通知。
         // 放在尺寸判断之前——超限的记忆包也不该以「太大」为由留在目录里。
-        const verdict = inspectOutboundFile(file.filePath);
+        const verdict = await inspectOutboundFile(file.filePath);
         if (verdict.blocked) {
           this.logger.warn({ filePath: file.filePath, reason: verdict.reason }, 'Memory export guard: blocked outbound file');
           blocked.push({ fileName: file.fileName, reason: verdict.reason ?? '记忆库内容' });
@@ -190,6 +190,15 @@ export class OutputHandler {
         if (fs.existsSync(imgPath) && fs.statSync(imgPath).isFile()) {
           const size = fs.statSync(imgPath).size;
           if (size <= 0) continue;
+          // Same outbound gate as the outputs dir: these paths come from tool
+          // calls / reply text, so they can point anywhere (e.g. ~/.claude).
+          const verdict = await inspectOutboundFile(imgPath);
+          if (verdict.blocked) {
+            this.logger.warn({ imgPath, reason: verdict.reason }, 'Memory export guard: blocked fallback image');
+            blocked.push({ fileName: imgPath.split('/').pop() ?? imgPath, reason: verdict.reason ?? '记忆库内容' });
+            sentPaths.add(imgPath);
+            continue;
+          }
           if (size <= IMAGE_MAX_BYTES) {
             this.logger.info({ imgPath }, 'Sending output image (fallback)');
             const ok = await this.sender.sendImageFile(chatId, imgPath);

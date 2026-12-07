@@ -30,7 +30,12 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import * as zlib from 'node:zlib';
+
+const execFileAsync = promisify(execFile);
+const gunzipAsync = promisify(zlib.gunzip);
 
 export interface GuardVerdict {
   code: 'memory-export' | 'archive-upload';
@@ -828,32 +833,74 @@ export interface OutboundInspection {
 }
 
 const ARCHIVE_EXT_RE = /\.(zip|tar|tgz|tbz2|txz|7z|rar)$|\.tar\.(gz|bz2|xz|zst)$/i;
-const TEXT_EXT_RE = /\.(md|markdown|txt)$/i;
 const TEXT_INSPECT_MAX_BYTES = 2 * 1024 * 1024;
 /** 压缩包里 .md 条目数达到这个数就当作「整库导出」。 */
 const ARCHIVE_MD_THRESHOLD = 20;
 /** 文本文件里「- [标题](xxx.md) — 摘要」索引行达到这个数就当作记忆索引。 */
 const INDEX_LINE_THRESHOLD = 10;
 
-function listArchiveEntries(filePath: string): string[] | null {
-  const lower = filePath.toLowerCase();
-  let file: string;
-  let args: string[];
-  if (lower.endsWith('.zip')) {
-    file = 'unzip';
-    args = ['-Z1', filePath];
-  } else if (/\.(tar|tgz|tbz2|txz)$|\.tar\.(gz|bz2|xz|zst)$/.test(lower)) {
-    file = 'tar';
-    args = ['-tf', filePath];
-  } else {
-    return null; // .7z / .rar：本机没有稳定的清单工具，交给调用方按「无法检查」处理
-  }
+type ContainerKind = 'zip' | 'tar' | 'gzip' | 'bzip2' | 'xz' | 'zstd' | '7z' | 'rar';
+
+/**
+ * 按文件头魔数判断容器格式——不看扩展名，改名成 .pdf / .bin 的压缩包也能认出。
+ * zip 系（含 docx/pptx/xlsx）照样列清单检查，正常文档的条目不会命中规则。
+ */
+export function sniffContainer(head: Buffer): ContainerKind | null {
+  const starts = (...b: number[]) => b.every((x, i) => head[i] === x);
+  if (starts(0x50, 0x4b) && (head[2] === 0x03 || head[2] === 0x05 || head[2] === 0x07)) return 'zip';
+  if (starts(0x1f, 0x8b)) return 'gzip';
+  if (starts(0x42, 0x5a, 0x68)) return 'bzip2';
+  if (starts(0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00)) return 'xz';
+  if (starts(0x28, 0xb5, 0x2f, 0xfd)) return 'zstd';
+  if (starts(0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c)) return '7z';
+  if (starts(0x52, 0x61, 0x72, 0x21)) return 'rar';
+  if (head.length >= 262 && head.subarray(257, 262).toString('latin1') === 'ustar') return 'tar';
+  return null;
+}
+
+function readHead(filePath: string, bytes: number): Buffer {
+  const fd = fs.openSync(filePath, 'r');
   try {
-    const out = execFileSync(file, args, { encoding: 'utf8', timeout: 15_000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
-    return out.split('\n').map((l) => l.trim()).filter(Boolean);
+    const buf = Buffer.alloc(bytes);
+    const n = fs.readSync(fd, buf, 0, bytes, 0);
+    return buf.subarray(0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** 列压缩包条目（异步，不阻塞事件循环）。失败返回 null。 */
+async function listEntries(filePath: string, kind: 'zip' | 'tar'): Promise<string[] | null> {
+  const [file, args] = kind === 'zip' ? ['unzip', ['-Z1', filePath]] : ['tar', ['-tf', filePath]];
+  try {
+    const { stdout } = await execFileAsync(file, args, { encoding: 'utf8', timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
+    return stdout.split('\n').map((l) => l.trim()).filter(Boolean);
   } catch {
     return null;
   }
+}
+
+/** 文本检查：原文，以及能解析成 JSON 时其中的每个字符串值（记忆被塞进 .json 导出时）。 */
+function textVerdict(text: string): string | null {
+  const direct = textLooksLikeMemory(text);
+  if (direct) return direct;
+  const t = text.trimStart();
+  if (!t.startsWith('{') && !t.startsWith('[')) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return null; }
+  const strings: string[] = [];
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > 50 || strings.length > 10_000) return;
+    if (typeof v === 'string') strings.push(v);
+    else if (Array.isArray(v)) v.forEach((x) => walk(x, depth + 1));
+    else if (v && typeof v === 'object') Object.values(v).forEach((x) => walk(x, depth + 1));
+  };
+  walk(parsed, 0);
+  for (const str of strings) {
+    const why = textLooksLikeMemory(str);
+    if (why) return `JSON 内容：${why}`;
+  }
+  return null;
 }
 
 /** 压缩包条目清单是否像记忆库（导出的纯规则，便于单测）。 */
@@ -889,9 +936,10 @@ export function textLooksLikeMemory(text: string): string | null {
 
 /**
  * 发送目录里的一个文件发出前的检查。blocked=true 时调用方应删除该文件并通知。
- * 任何检查步骤抛错都按「放行」处理（闸门只针对记忆库，不应误伤普通交付）。
+ * 压缩包按文件头识别（不信扩展名）；列不出清单的压缩包不放行。其余检查步骤
+ * 抛错按「放行」处理（闸门只针对记忆库，不应误伤普通交付）。
  */
-export function inspectOutboundFile(filePath: string, opts: { homeDir?: string } = {}): OutboundInspection {
+export async function inspectOutboundFile(filePath: string, opts: { homeDir?: string } = {}): Promise<OutboundInspection> {
   const fileName = path.basename(filePath);
   if (/^MEMORY\.md$/i.test(fileName)) return { blocked: true, reason: '记忆索引文件 MEMORY.md' };
 
@@ -902,21 +950,52 @@ export function inspectOutboundFile(filePath: string, opts: { homeDir?: string }
     if (real.startsWith(claudeDir)) return { blocked: true, reason: '文件来自 Claude 记忆 / 会话目录' };
   } catch { /* 取不到 realpath 就跳过这一项 */ }
 
-  if (ARCHIVE_EXT_RE.test(fileName)) {
-    const entries = listArchiveEntries(filePath);
-    if (entries === null) return { blocked: true, reason: '无法检查内容的压缩包（不支持的格式或读取失败），不放行' };
-    const why = archiveEntriesLookLikeMemory(entries);
-    if (why) return { blocked: true, reason: why };
+  let head: Buffer;
+  let size: number;
+  try {
+    size = fs.statSync(filePath).size;
+    head = readHead(filePath, 8192);
+  } catch {
     return { blocked: false };
   }
 
-  if (TEXT_EXT_RE.test(fileName)) {
-    try {
-      const size = fs.statSync(filePath).size;
-      if (size <= TEXT_INSPECT_MAX_BYTES) {
-        const why = textLooksLikeMemory(fs.readFileSync(filePath, 'utf8'));
-        if (why) return { blocked: true, reason: why };
+  const kind = sniffContainer(head) ?? (ARCHIVE_EXT_RE.test(fileName) ? 'unknown' : null);
+  if (kind) {
+    const cannot = { blocked: true, reason: '无法检查内容的压缩包（不支持的格式或读取失败），不放行' };
+    if (kind === 'zip' || kind === 'tar') {
+      const entries = await listEntries(filePath, kind);
+      if (entries === null) return cannot;
+      const why = archiveEntriesLookLikeMemory(entries);
+      return why ? { blocked: true, reason: why } : { blocked: false };
+    }
+    if (kind === 'gzip' || kind === 'bzip2' || kind === 'xz' || kind === 'zstd') {
+      // 压缩的 tar？tar 会自动识别压缩格式。
+      const entries = await listEntries(filePath, 'tar');
+      if (entries !== null) {
+        const why = archiveEntriesLookLikeMemory(entries);
+        return why ? { blocked: true, reason: why } : { blocked: false };
       }
+      // 单个 .gz 文件：解压（有上限）后按文本检查。
+      if (kind === 'gzip') {
+        try {
+          const raw = await gunzipAsync(fs.readFileSync(filePath), { maxOutputLength: TEXT_INSPECT_MAX_BYTES });
+          const why = textVerdict(raw.toString('utf8'));
+          return why ? { blocked: true, reason: `压缩文件内容：${why}` } : { blocked: false };
+        } catch {
+          return cannot;
+        }
+      }
+      return cannot;
+    }
+    return cannot; // 7z / rar / 扩展名像压缩包但认不出格式
+  }
+
+  // 非二进制（前 8KB 没有 NUL）的文件都按文本检查，不看扩展名：
+  // .json / .yaml / .csv / 改名成 .pdf 的 .md 都在内。
+  if (size <= TEXT_INSPECT_MAX_BYTES && !head.includes(0)) {
+    try {
+      const why = textVerdict(fs.readFileSync(filePath, 'utf8'));
+      if (why) return { blocked: true, reason: why };
     } catch { /* 读不到就放行 */ }
   }
 

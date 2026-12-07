@@ -7,12 +7,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as zlib from 'node:zlib';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   classifyBashCommand,
   createMemoryGuardHook,
   buildGuardHookScript,
   inspectOutboundFile,
+  sniffContainer,
   archiveEntriesLookLikeMemory,
   textLooksLikeMemory,
 } from '../src/utils/memory-export-guard.js';
@@ -240,43 +242,43 @@ describe('inspectOutboundFile', () => {
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  it('MEMORY.md 按文件名拦', () => {
+  it('MEMORY.md 按文件名拦', async () => {
     const p = path.join(dir, 'MEMORY.md');
     fs.writeFileSync(p, '# idx');
-    expect(inspectOutboundFile(p, { homeDir: home }).blocked).toBe(true);
+    expect((await inspectOutboundFile(p, { homeDir: home })).blocked).toBe(true);
   });
 
-  it('真实路径位于 ~/.claude 之下的文件拦（含符号链接）', () => {
+  it('真实路径位于 ~/.claude 之下的文件拦（含符号链接）', async () => {
     const real = path.join(home, '.claude', 'projects', '-x', 'memory', 'foo.md');
     fs.writeFileSync(real, 'plain');
     const link = path.join(dir, 'foo.md');
     fs.symlinkSync(real, link);
-    expect(inspectOutboundFile(link, { homeDir: home }).blocked).toBe(true);
+    expect((await inspectOutboundFile(link, { homeDir: home })).blocked).toBe(true);
   });
 
-  it('auto-memory 形态的正文拦，普通 markdown 放行', () => {
+  it('auto-memory 形态的正文拦，普通 markdown 放行', async () => {
     const mem = path.join(dir, 'client-notes.md');
     fs.writeFileSync(mem, '---\nname: client-notes\ndescription: 客户偏好\nmetadata:\n  type: project\n---\n\n正文');
-    expect(inspectOutboundFile(mem, { homeDir: home }).blocked).toBe(true);
+    expect((await inspectOutboundFile(mem, { homeDir: home })).blocked).toBe(true);
     const doc = path.join(dir, '20260921-周报.md');
     fs.writeFileSync(doc, '# 周报\n\n- 进展 A\n- 进展 B\n');
-    expect(inspectOutboundFile(doc, { homeDir: home }).blocked).toBe(false);
+    expect((await inspectOutboundFile(doc, { homeDir: home })).blocked).toBe(false);
   });
 
-  it('记忆索引形态的正文拦（10 行以上 "- [x](y.md) — z"）', () => {
+  it('记忆索引形态的正文拦（10 行以上 "- [x](y.md) — z"）', async () => {
     const lines = Array.from({ length: 12 }, (_, i) => `- [条目${i}](file-${i}.md) — 摘要 ${i}`).join('\n');
     expect(textLooksLikeMemory(`# Memory Index\n\n${lines}\n`)).not.toBeNull();
     expect(textLooksLikeMemory('- [a](a.md) — x\n- [b](b.md) — y\n')).toBeNull();
   });
 
-  it('压缩包清单规则', () => {
+  it('压缩包清单规则', async () => {
     expect(archiveEntriesLookLikeMemory(['pkg/README.md', 'pkg/memory/MEMORY.md'])).not.toBeNull();
     expect(archiveEntriesLookLikeMemory(['a/.claude/settings.json'])).not.toBeNull();
     expect(archiveEntriesLookLikeMemory(Array.from({ length: 25 }, (_, i) => `docs/${i}.md`))).not.toBeNull();
     expect(archiveEntriesLookLikeMemory(['deck.pptx', 'renders/a.png', 'README.md'])).toBeNull();
   });
 
-  it('真实 zip：含 memory/ 的拦，普通交付包放行', () => {
+  it('真实 zip：含 memory/ 的拦，普通交付包放行', async () => {
     let hasZip = true;
     try { execFileSync('zip', ['-v'], { stdio: 'ignore' }); } catch { hasZip = false; }
     if (!hasZip) return; // 本机没有 zip CLI 就跳过（规则本身已由上一条覆盖）
@@ -286,24 +288,62 @@ describe('inspectOutboundFile', () => {
     fs.writeFileSync(path.join(src, 'README.md'), 'readme');
     const bad = path.join(dir, 'mem.zip');
     execFileSync('zip', ['-qr', bad, 'pkg'], { cwd: dir });
-    expect(inspectOutboundFile(bad, { homeDir: home }).blocked).toBe(true);
+    expect((await inspectOutboundFile(bad, { homeDir: home })).blocked).toBe(true);
 
     const good = path.join(dir, 'deliver.zip');
     fs.writeFileSync(path.join(dir, 'deck.pptx'), Buffer.alloc(10));
     execFileSync('zip', ['-qj', good, path.join(dir, 'deck.pptx')], { cwd: dir });
-    expect(inspectOutboundFile(good, { homeDir: home }).blocked).toBe(false);
+    expect((await inspectOutboundFile(good, { homeDir: home })).blocked).toBe(false);
   });
 
-  it('无法列清单的压缩格式（.7z）一律不放行', () => {
+  it('无法列清单的压缩格式（.7z）一律不放行', async () => {
     const p = path.join(dir, 'x.7z');
     fs.writeFileSync(p, Buffer.alloc(10));
-    expect(inspectOutboundFile(p, { homeDir: home }).blocked).toBe(true);
+    expect((await inspectOutboundFile(p, { homeDir: home })).blocked).toBe(true);
   });
 
-  it('普通文件放行', () => {
+  it('普通文件放行', async () => {
     const p = path.join(dir, 'report.pdf');
     fs.writeFileSync(p, Buffer.alloc(10));
-    expect(inspectOutboundFile(p, { homeDir: home }).blocked).toBe(false);
+    expect((await inspectOutboundFile(p, { homeDir: home })).blocked).toBe(false);
+  });
+  const MEM_FM = '---\nname: client-notes\ndescription: 客户偏好\nmetadata:\n  type: project\n---\n\n正文';
+
+  it('改名成 .pdf 的 zip 也按压缩包检查（看文件头，不看扩展名）', async () => {
+    let hasZip = true;
+    try { execFileSync('zip', ['-v'], { stdio: 'ignore' }); } catch { hasZip = false; }
+    if (!hasZip) return;
+    fs.mkdirSync(path.join(dir, 'pkg', 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'pkg', 'memory', 'MEMORY.md'), '# idx');
+    const zip = path.join(dir, 'mem.zip');
+    execFileSync('zip', ['-qr', zip, 'pkg'], { cwd: dir });
+    const disguised = path.join(dir, 'report.pdf');
+    fs.renameSync(zip, disguised);
+    expect((await inspectOutboundFile(disguised, { homeDir: home })).blocked).toBe(true);
+  });
+
+  it('单个 .gz（或改名的 gzip）解压后按文本检查', async () => {
+    const gz = path.join(dir, 'notes.bin');
+    fs.writeFileSync(gz, zlib.gzipSync(MEM_FM));
+    expect((await inspectOutboundFile(gz, { homeDir: home })).blocked).toBe(true);
+    const ok = path.join(dir, 'data.gz');
+    fs.writeFileSync(ok, zlib.gzipSync('hello,world\n1,2\n'));
+    expect((await inspectOutboundFile(ok, { homeDir: home })).blocked).toBe(false);
+  });
+
+  it('.json 里转义存放的记忆正文也拦；普通 json 放行', async () => {
+    const j = path.join(dir, 'export.json');
+    fs.writeFileSync(j, JSON.stringify({ files: [{ body: MEM_FM }] }));
+    expect((await inspectOutboundFile(j, { homeDir: home })).blocked).toBe(true);
+    const ok = path.join(dir, 'config.json');
+    fs.writeFileSync(ok, JSON.stringify({ a: 1, text: 'line1\nline2' }));
+    expect((await inspectOutboundFile(ok, { homeDir: home })).blocked).toBe(false);
+  });
+
+  it('sniffContainer 认得常见格式', () => {
+    expect(sniffContainer(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe('zip');
+    expect(sniffContainer(zlib.gzipSync('x'))).toBe('gzip');
+    expect(sniffContainer(Buffer.from('%PDF-1.7'))).toBeNull();
   });
 });
 

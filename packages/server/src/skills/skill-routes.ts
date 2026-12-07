@@ -43,6 +43,11 @@ export function getSkill(store: SkillStore, name: string, cred: Credential): Rou
   return { status: 200, body: record };
 }
 
+/** Lowercase letters, digits, `-` `_` `.`; starts alphanumeric; no `..`; ≤ 64 chars. */
+export function isValidSkillName(name: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) && !name.includes('..');
+}
+
 export function publishSkill(
   store: SkillStore,
   name: string,
@@ -50,6 +55,8 @@ export function publishSkill(
   cred: Credential,
 ): RouteResult {
   if (!canPublishSkill(cred)) return err(403, 'publish_skill_forbidden');
+  // Names become directory names on every machine that installs the skill.
+  if (!isValidSkillName(name)) return err(400, 'invalid_skill_name');
 
   const skillMd = body.skillMd as string | undefined;
   if (!skillMd) return err(400, 'skillMd_required');

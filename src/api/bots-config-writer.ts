@@ -84,8 +84,12 @@ export function updateBot(configPath: string, name: string, updates: Record<stri
  * dropped sub-key — e.g. leadTeam.rolloverAtTokens back to default — must go). */
 const REPLACE_WHOLE_KEYS = new Set(['leadTeam']);
 
+/** Keys that would reach Object.prototype through `target[key]` (JSON.parse keeps `__proto__` as an own key). */
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function mergeInto(target: Record<string, unknown>, updates: Record<string, unknown>, topLevel = true): void {
   for (const [key, value] of Object.entries(updates)) {
+    if (UNSAFE_KEYS.has(key)) continue;
     if (key === 'name' || key === 'platform') continue; // immutable
     if (value === undefined || value === null || value === '') {
       delete target[key];

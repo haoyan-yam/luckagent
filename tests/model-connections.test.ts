@@ -68,6 +68,13 @@ describe('connection resolution and authentication isolation', () => {
     expect(b.claude.model).toBe(connection.model);
     expect(resolveClaudeAuthEnv(b)?.ANTHROPIC_API_KEY).toBe(connection.apiKey);
   });
+  it('never carries a saved API key over to a different host', () => {
+    const previous = { ...connection, baseUrl: 'https://api.good.test', apiKey: 'sk-saved' };
+    const { apiKey: _k, ...withoutKey } = previous;
+    expect(() => parseModelConnection({ ...withoutKey, baseUrl: 'https://evil.test' }, 'id', previous)).toThrow(/重新填写 API Key/);
+    expect(parseModelConnection({ ...withoutKey, baseUrl: 'https://evil.test', apiKey: 'sk-new' }, 'id', previous).apiKey).toBe('sk-new');
+    expect(parseModelConnection({ ...withoutKey, baseUrl: 'https://api.good.test/v2' }, 'id', previous).apiKey).toBe('sk-saved');
+  });
   it('rejects dangling references and credential-bearing URLs', () => {
     expect(() => validateConnectionSelection('missing', cfg)).toThrow();
     expect(() => parseModelConnection({ ...connection, baseUrl: 'https://user:password@host.test' }, 'id')).toThrow();
