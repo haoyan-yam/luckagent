@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { expandUserPath } from '../config.js';
 import type { Candidate } from './scan.js';
+import { housekeepingDir } from './config.js';
 
 export interface ArchiveTargetStatus {
   ok: boolean;
@@ -120,14 +121,119 @@ export async function archiveFile(c: Candidate, archiveRoot: string): Promise<Ac
   }
 }
 
+const TRASH_BATCH_RE = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$/;
+
+/**
+ * Our own recycle bin, not ~/.Trash: the macOS Trash is behind Full Disk
+ * Access, and granting that to node would hand it — and every bot session the
+ * bridge starts — mail, messages, browser data and more. We purge it ourselves
+ * (trash.keepDays), so the system Trash adds nothing.
+ */
+export function trashRoot(): string {
+  return path.join(housekeepingDir(), '回收站');
+}
+
 export function trashBatchDir(runStartedAt: number): string {
   const d = new Date(runStartedAt);
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
-  return path.join(os.homedir(), '.Trash', `luckagent-清理-${stamp}`);
+  return path.join(trashRoot(), stamp);
 }
 
-/** Move into a per-run folder in ~/.Trash, keeping the original path readable in the file name. */
+/** One per-run folder in the recycle bin. `at` comes from the folder name (local time, minute precision). */
+export interface TrashBatch {
+  dir: string;
+  at: number;
+}
+
+/**
+ * Batch folders in the recycle bin — only real directories whose name we would
+ * have made; anything else someone put there is never listed (nor deleted).
+ * Throws if the folder can't be read: the caller reports it.
+ */
+export function listTrashBatches(): TrashBatch[] {
+  const root = trashRoot();
+  let names: string[];
+  try {
+    names = fs.readdirSync(root);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+  const out: TrashBatch[] = [];
+  for (const n of names) {
+    const m = TRASH_BATCH_RE.exec(n.normalize('NFC'));
+    if (!m) continue;
+    const dir = path.join(root, n);
+    try {
+      if (!fs.lstatSync(dir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    out.push({ dir, at: new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime() });
+  }
+  return out.sort((a, b) => a.at - b.at);
+}
+
+/** Files and bytes under a folder, without following links. */
+export function folderSize(dir: string): { files: number; bytes: number } {
+  let files = 0;
+  let bytes = 0;
+  const walk = (d: string) => {
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else {
+        try {
+          bytes += fs.lstatSync(p).size;
+          files++;
+        } catch {
+          /* vanished */
+        }
+      }
+    }
+  };
+  walk(dir);
+  return { files, bytes };
+}
+
+/** Delete one batch folder for good. Refuses anything that isn't one of ours, directly in the recycle bin. */
+export async function purgeTrashBatch(dir: string): Promise<{ ok: true } | { ok: false; note: string }> {
+  if (path.dirname(dir) !== trashRoot() || !TRASH_BATCH_RE.test(path.basename(dir).normalize('NFC'))) {
+    return { ok: false, note: '不是清理归档放进回收站的批次，没有删除' };
+  }
+  try {
+    const st = await fs.promises.lstat(dir);
+    if (!st.isDirectory()) return { ok: false, note: '不是文件夹，没有删除' };
+    await fs.promises.rm(dir, { recursive: true, force: true });
+    return { ok: true };
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException;
+    if (err.code === 'ENOENT') return { ok: true };
+    return { ok: false, note: err.message };
+  }
+}
+
+/** rename, or copy + delete when the two paths are on different disks (keeps mtime). */
+async function moveFile(from: string, to: string): Promise<void> {
+  try {
+    await fs.promises.rename(from, to);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+    const st = await fs.promises.stat(from);
+    await fs.promises.copyFile(from, to);
+    await fs.promises.utimes(to, st.atime, st.mtime);
+    await fs.promises.unlink(from);
+  }
+}
+
+/** Move into a per-run folder in the recycle bin, keeping the original path readable in the file name. */
 export async function trashFile(c: Candidate, batchDir: string): Promise<ActionResult> {
   if (!(await unchanged(c))) return { status: 'skipped', note: '扫描后文件有变动' };
   try {
@@ -135,12 +241,10 @@ export async function trashFile(c: Candidate, batchDir: string): Promise<ActionR
     const flat = path.relative(os.homedir(), c.abs).split(path.sep).join('__');
     let dest = path.join(batchDir, flat);
     if (fs.existsSync(dest)) dest = stampedName(dest);
-    await fs.promises.rename(c.abs, dest);
+    await moveFile(c.abs, dest);
     return { status: 'trashed', dest };
   } catch (e) {
-    const err = e as NodeJS.ErrnoException;
-    const hint = err.code === 'EPERM' ? '（没有废纸篓权限：系统设置 → 隐私与安全性 → 完全磁盘访问权限 里给 node 授权）' : '';
-    return { status: 'error', note: `${err.message}${hint}` };
+    return { status: 'error', note: (e as Error).message };
   }
 }
 
@@ -158,13 +262,13 @@ export async function restoreFile(
   if (!e.dest) return { ok: false, note: '没有记录去向' };
   if (fs.existsSync(e.path)) return { ok: false, note: '原位置已有同名文件，没有覆盖' };
   if (!fs.existsSync(e.dest)) {
-    return { ok: false, note: e.status === 'archived' ? '在硬盘上找不到（硬盘没接上？）' : '废纸篓里找不到（可能已清空）' };
+    return { ok: false, note: e.status === 'archived' ? '在硬盘上找不到（硬盘没接上？）' : (e.dest.includes('/.Trash/') ? '废纸篓里找不到（可能已清空）' : '回收站里找不到（可能已过保留期被彻底删除）') };
   }
   try {
     await fs.promises.mkdir(path.dirname(e.path), { recursive: true });
     if (e.status === 'trashed') {
-      await fs.promises.rename(e.dest, e.path);
-      return { ok: true, note: '已从废纸篓放回' };
+      await moveFile(e.dest, e.path);
+      return { ok: true, note: e.dest.includes('/.Trash/') ? '已从废纸篓放回' : '已从回收站放回' };
     }
     const tmp = `${e.path}.restoring`;
     await fs.promises.copyFile(e.dest, tmp);

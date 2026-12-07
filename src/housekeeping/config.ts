@@ -11,13 +11,13 @@ import { isValidCron } from '../scheduler/cron-utils.js';
  * - codex-exec-sessions: Codex rollout files written by `codex exec` (image-gen), never by the TUI
  */
 export type RuleKind = 'files' | 'extracted-zip' | 'codex-exec-sessions';
-/** archive = copy to archiveRoot, verify SHA-1, then delete local; trash = move to ~/.Trash */
+/** archive = copy to archiveRoot, verify SHA-1, then delete local; trash = move to our recycle bin (~/.luckagent/housekeeping/回收站) */
 export type RuleAction = 'archive' | 'trash';
 /**
  * always = every run processes everything that matches;
  * pressure = only when the rule's disk is fuller than pressure.startUsedPct, oldest first,
  * until it is back down to pressure.stopUsedPct. Archive rules only — trash frees nothing
- * until the Trash is emptied.
+ * until the recycle bin batch is purged.
  */
 export type RuleTrigger = 'always' | 'pressure';
 
@@ -69,10 +69,21 @@ export interface PressureConfig {
   stopUsedPct: number;
 }
 
+/** What `trash` rules put in the recycle bin is deleted for good after this long. */
+export interface TrashConfig {
+  /**
+   * A batch moved to the recycle bin on day D is deleted by the first full run on or
+   * after day D + keepDays (so with 7, today's run empties last week's same day).
+   * 0 = never; the batches stay until deleted by hand.
+   */
+  keepDays: number;
+}
+
 export interface HousekeepingConfig {
   /** enabled is the master switch for every automatic run: cron and pressure-triggered. */
   schedule: { enabled: boolean; cron: string };
   pressure: PressureConfig;
+  trash: TrashConfig;
   /** Where `archive` rules copy to, e.g. /Volumes/NAS/luckagent-archive. Empty = archive rules are skipped. */
   archiveRoot: string;
   rules: HousekeepingRule[];
@@ -89,6 +100,10 @@ export const RULE_TRIGGERS: RuleTrigger[] = ['always', 'pressure'];
 
 export function defaultPressure(): PressureConfig {
   return { startUsedPct: 70, stopUsedPct: 60 };
+}
+
+export function defaultTrash(): TrashConfig {
+  return { keepDays: 7 };
 }
 const FONT_GLOBS = ['**/*.{ttf,otf,ttc}'];
 /** Bulky, regenerable-or-superseded file types in work/: images, documents, audio/video. */
@@ -114,6 +129,7 @@ export function defaultConfig(): HousekeepingConfig {
     schedule: { enabled: false, cron: '0 3 * * *' },
     archiveRoot: '',
     pressure: defaultPressure(),
+    trash: defaultTrash(),
     alert: defaultAlert(),
     rules: [
       {
@@ -251,7 +267,7 @@ export function validateConfig(
     if (!Number.isFinite(minSizeMB) || minSizeMB < 0) return { ok: false, error: `「${name}」最小体积无效` };
     // Missing = an older config: archive rules move to pressure mode, which only ever archives less.
     const trigger: RuleTrigger = RULE_TRIGGERS.includes(r.trigger as RuleTrigger) ? (r.trigger as RuleTrigger) : action === 'archive' ? 'pressure' : 'always';
-    if (trigger === 'pressure' && action !== 'archive') return { ok: false, error: `「${name}」移到废纸篓不会腾出空间，只能设为每次都执行` };
+    if (trigger === 'pressure' && action !== 'archive') return { ok: false, error: `「${name}」移到回收站要等保留期满才腾出空间，只能设为每次都执行` };
     let id = typeof r.id === 'string' && /^[\w-]{1,64}$/.test(r.id) ? r.id : randomUUID().slice(0, 8);
     while (ids.has(id)) id = randomUUID().slice(0, 8);
     ids.add(id);
@@ -303,5 +319,11 @@ export function validateConfig(
   if (!Number.isFinite(pressure.stopUsedPct) || pressure.stopUsedPct < 10 || pressure.stopUsedPct > pressure.startUsedPct - 5) {
     return { ok: false, error: '停止归档的用量要在 10% 以上，并且比开始线至少低 5 个百分点' };
   }
-  return { ok: true, config: { schedule: { enabled: sched.enabled === true, cron }, archiveRoot, pressure, rules, alert } };
+  // Missing = an older config: on, at the default.
+  const tr = (o.trash ?? {}) as Record<string, unknown>;
+  const trash: TrashConfig = { keepDays: tr.keepDays == null ? defaultTrash().keepDays : Number(tr.keepDays) };
+  if (!Number.isInteger(trash.keepDays) || trash.keepDays < 0 || trash.keepDays > 365) {
+    return { ok: false, error: '回收站保留天数要是 0 到 365 的整数（0 = 不自动删除）' };
+  }
+  return { ok: true, config: { schedule: { enabled: sched.enabled === true, cron }, archiveRoot, pressure, trash, rules, alert } };
 }

@@ -33,7 +33,7 @@ type RuleKind = 'files' | 'extracted-zip' | 'codex-exec-sessions';
 type RuleAction = 'archive' | 'trash';
 type RuleTrigger = 'always' | 'pressure';
 type RunTrigger = 'manual' | 'schedule' | 'pressure';
-type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored' | 'deferred';
+type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored' | 'deferred' | 'purged';
 
 interface Rule {
   id: string;
@@ -83,6 +83,32 @@ interface PressureStat {
   doneBytes: number;
 }
 
+interface TrashBatchStat {
+  dir: string;
+  at: number;
+  files: number;
+  bytes: number;
+  status: 'pending' | 'purged' | 'error';
+  note?: string;
+}
+
+interface TrashPurgeStat {
+  keepDays: number;
+  cutoff: number;
+  batches: TrashBatchStat[];
+  files: number;
+  bytes: number;
+  error?: string;
+}
+
+interface TrashBatchInfo {
+  dir: string;
+  at: number;
+  files: number;
+  bytes: number;
+  purgeFrom: number | null;
+}
+
 interface BulkChange {
   from: number;
   to: number;
@@ -93,6 +119,7 @@ interface BulkChange {
 interface Config {
   schedule: { enabled: boolean; cron: string };
   pressure: PressureConfig;
+  trash?: { keepDays: number };
   archiveRoot: string;
   rules: Rule[];
   alert?: AlertConfig;
@@ -127,6 +154,7 @@ interface RunSummary {
   rules: RuleSummary[];
   totals: { matched: number; matchedBytes: number; done: number; doneBytes: number; skipped: number; errors: number; protected?: number; protectedBytes?: number; deferred?: number; deferredBytes?: number };
   pressure?: PressureStat[];
+  trashPurge?: TrashPurgeStat;
   freeBefore?: number;
   freeAfter?: number;
   archiveRoot?: string;
@@ -154,6 +182,7 @@ interface Status {
   disk: { totalBytes: number; freeBytes: number } | null;
   archive: { ok: boolean; root: string; reason?: string; freeBytes?: number };
   pressure?: PressureStat[];
+  trashBatches?: TrashBatchInfo[];
   bulkChange?: BulkChange | null;
   bots: string[];
 }
@@ -173,13 +202,24 @@ const KIND_HELP: Record<RuleKind, string> = {
 const ENTRY_STATUS: Record<EntryStatus, { label: string; color: string }> = {
   pending: { label: '将处理', color: 'blue' },
   archived: { label: '已归档', color: 'green' },
-  trashed: { label: '已进废纸篓', color: 'cyan' },
+  trashed: { label: '已进回收站', color: 'cyan' },
   skipped: { label: '跳过', color: 'orange' },
   error: { label: '出错', color: 'red' },
   protected: { label: '受保护', color: 'gold' },
   restored: { label: '已恢复', color: 'purple' },
   deferred: { label: '暂不归档', color: 'default' },
+  purged: { label: '已彻底删除', color: 'default' },
 };
+
+/** First day a run deletes a Trash batch that went in at `at` (same rule as the server). */
+const purgeDay = (at: number, keepDays: number) => {
+  const d = new Date(at);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + keepDays);
+  return d.getTime();
+};
+
+const batchName = (dir: string) => dir.replace(/^.*\/\.Trash\//, '废纸篓/').replace(/^.*\/housekeeping\/回收站\//, '回收站/');
 
 const TRIGGER_LABEL: Record<RunTrigger, string> = { manual: '手动', schedule: '定时', pressure: '磁盘紧张' };
 
@@ -212,7 +252,7 @@ function fmtDuration(ms?: number): string {
   return m < 60 ? `${m} 分 ${s % 60} 秒` : `${Math.floor(m / 60)} 时 ${m % 60} 分`;
 }
 
-const actionTag = (a: RuleAction) => (a === 'archive' ? <Tag color="purple">归档到硬盘</Tag> : <Tag color="cyan">移到废纸篓</Tag>);
+const actionTag = (a: RuleAction) => (a === 'archive' ? <Tag color="purple">归档到硬盘</Tag> : <Tag color="cyan">移到回收站</Tag>);
 
 const runStatusTag = (r: RunSummary) => {
   if (r.status === 'running') return <Tag color="processing">进行中</Tag>;
@@ -247,11 +287,12 @@ export default function HousekeepingPage() {
         enabled: cfg.schedule.enabled,
         startUsedPct: cfg.pressure?.startUsedPct ?? 70,
         stopUsedPct: cfg.pressure?.stopUsedPct ?? 60,
+        trashKeepDays: cfg.trash?.keepDays ?? 7,
       });
     }
     // only when the server config changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(cfg?.schedule), JSON.stringify(cfg?.pressure), cfg?.archiveRoot]);
+  }, [JSON.stringify(cfg?.schedule), JSON.stringify(cfg?.pressure), JSON.stringify(cfg?.trash), cfg?.archiveRoot]);
 
   const saveConfig = async (next: Config, ok = '已保存') => {
     setSaving(true);
@@ -303,6 +344,7 @@ export default function HousekeepingPage() {
       archiveRoot: (v.archiveRoot || '').trim(),
       schedule: { enabled: !!v.enabled, cron: v.cron.trim() },
       pressure: { startUsedPct: v.startUsedPct, stopUsedPct: v.stopUsedPct },
+      trash: { keepDays: v.trashKeepDays },
     });
   };
 
@@ -611,6 +653,28 @@ export default function HousekeepingPage() {
               </Descriptions.Item>
             );
           })}
+          <Descriptions.Item label="回收站" span={2}>
+            {(() => {
+              const list = data?.trashBatches ?? [];
+              const keep = cfg?.trash?.keepDays ?? 7;
+              const head = keep > 0 ? `移到回收站的文件保留 ${keep} 天，之后由执行时彻底删除` : '不自动清空，移到回收站的文件会一直留着';
+              if (!list.length) return <span>{head}；目前回收站是空的</span>;
+              const files = list.reduce((n, b) => n + b.files, 0);
+              const bytes = list.reduce((n, b) => n + b.bytes, 0);
+              const next = list.find((b) => b.purgeFrom != null);
+              return (
+                <span>
+                  {head}；现在有 {list.length} 批 · {files} 个 · {fmtBytes(bytes)}
+                  {next?.purgeFrom != null && (
+                    <Typography.Text type="secondary">
+                      {' '}
+                      （最早一批 {fmt(next.at, 'MM-DD')} 放入，{fmt(next.purgeFrom, 'MM-DD')} 起彻底删除）
+                    </Typography.Text>
+                  )}
+                </span>
+              );
+            })()}
+          </Descriptions.Item>
         </Descriptions>
 
         <Form form={settingsForm} layout="inline" style={{ marginTop: 16, rowGap: 8 }}>
@@ -638,6 +702,14 @@ export default function HousekeepingPage() {
             tooltip="归档到磁盘用量降到这个比例就停，比开始线至少低 5 个百分点，免得刚停又触发"
           >
             <InputNumber min={10} max={93} addonAfter="%" style={{ width: 110 }} />
+          </Form.Item>
+          <Form.Item
+            name="trashKeepDays"
+            label="回收站保留"
+            rules={[{ required: true, message: '必填' }]}
+            tooltip="「移到回收站」的文件放在 ~/.luckagent/housekeeping/回收站，满这么多天后执行时彻底删除（例如 7 天：今天删上周同一天放进去的）。删除后不能再恢复。0 = 不自动删除"
+          >
+            <InputNumber min={0} max={365} precision={0} addonAfter="天" style={{ width: 110 }} />
           </Form.Item>
           <Form.Item>
             <Button onClick={onSaveSettings} loading={saving}>
@@ -697,7 +769,7 @@ export default function HousekeepingPage() {
               <Radio.Group
                 options={[
                   { value: 'archive', label: '归档到硬盘' },
-                  { value: 'trash', label: '移到废纸篓' },
+                  { value: 'trash', label: '移到回收站' },
                 ]}
               />
             </Form.Item>
@@ -722,7 +794,7 @@ export default function HousekeepingPage() {
                 </Form.Item>
               ) : (
                 <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
-                  移到废纸篓的规则每次都执行（废纸篓清空前不腾出空间，不能按磁盘用量触发）。
+                  移到回收站的规则每次都执行（要等保留期满彻底删除才腾出空间，不能按磁盘用量触发）。
                 </Typography.Paragraph>
               )
             }
@@ -766,14 +838,14 @@ export default function HousekeepingPage() {
         </Form>
       </Modal>
 
-      <RunDrawer runId={openRun} onClose={() => setOpenRun(null)} />
+      <RunDrawer runId={openRun} keepDays={cfg?.trash?.keepDays ?? 7} onClose={() => setOpenRun(null)} />
     </Space>
   );
 }
 
 // ---------------------------------------------------------------- run detail
 
-function RunDrawer({ runId, onClose }: { runId: string | null; onClose: () => void }) {
+function RunDrawer({ runId, keepDays, onClose }: { runId: string | null; keepDays: number; onClose: () => void }) {
   const [status, setStatus] = useState<EntryStatus | undefined>();
   const [rule, setRule] = useState<string | undefined>();
   const [q, setQ] = useState('');
@@ -841,7 +913,17 @@ function RunDrawer({ runId, onClose }: { runId: string | null; onClose: () => vo
               </Descriptions.Item>
             )}
             {run.archiveRoot && <Descriptions.Item label="归档到">{run.archiveRoot}</Descriptions.Item>}
-            {run.trashDir && <Descriptions.Item label="废纸篓">{run.trashDir.replace(/^.*\/\.Trash\//, '废纸篓/')}</Descriptions.Item>}
+            {run.trashDir && (
+              <Descriptions.Item label="回收站">
+                {batchName(run.trashDir)}
+                {keepDays > 0 && !!data?.counts.trashed && (
+                  <Typography.Text type="secondary">
+                    {' '}
+                    （{fmt(purgeDay(run.startedAt, keepDays), 'MM-DD')} 起彻底删除，之前可以恢复）
+                  </Typography.Text>
+                )}
+              </Descriptions.Item>
+            )}
           </Descriptions>
           {(run.pressure ?? []).map((v) => (
             <Alert
@@ -856,6 +938,29 @@ function RunDrawer({ runId, onClose }: { runId: string | null; onClose: () => vo
               }
             />
           ))}
+          {run.trashPurge && (run.trashPurge.error || run.trashPurge.batches.length > 0) && (
+            <Alert
+              type={run.trashPurge.error || run.trashPurge.batches.some((b) => b.status === 'error') ? 'warning' : 'info'}
+              showIcon
+              message={
+                run.trashPurge.error
+                  ? `回收站：${run.trashPurge.error}`
+                  : `回收站：${run.dryRun ? '将' : '已'}彻底删除 ${fmt(run.trashPurge.cutoff - 1, 'MM-DD')} 及以前放入的 ${run.trashPurge.batches.length} 批 · ${run.trashPurge.files} 个 · ${fmtBytes(run.trashPurge.bytes)}（保留 ${run.trashPurge.keepDays} 天）`
+              }
+              description={
+                run.trashPurge.batches.length ? (
+                  <ul style={{ margin: 0, paddingLeft: 18 }}>
+                    {run.trashPurge.batches.map((b) => (
+                      <li key={b.dir}>
+                        {batchName(b.dir)} · {b.files} 个 · {fmtBytes(b.bytes)}
+                        {b.status === 'error' && <Typography.Text type="danger"> 没删掉：{b.note}</Typography.Text>}
+                      </li>
+                    ))}
+                  </ul>
+                ) : undefined
+              }
+            />
+          )}
 
           <Table
             rowKey="id"
@@ -1062,7 +1167,7 @@ function AlertCard({ status, saving, onSave }: { status: Status | null; saving: 
   return (
     <Card title="异常提醒" size="small">
       <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-        正常执行不打扰；只在执行失败、归档规则因硬盘没接上被跳过、出错较多、没有废纸篓权限，本机可用空间低于提醒线，或 NAS 归档硬盘剩余不到 50G 时，由选定的机器人发一条飞书消息（空间提醒每天最多一次）。可以私聊发给个人，也可以发到群，可以多选。
+        正常执行不打扰；只在执行失败、归档规则因硬盘没接上被跳过、出错较多，本机可用空间低于提醒线，或 NAS 归档硬盘剩余不到 50G 时，由选定的机器人发一条飞书消息（空间提醒每天最多一次）。可以私聊发给个人，也可以发到群，可以多选。
       </Typography.Paragraph>
       <Form form={form} layout="vertical" onFinish={submit} style={{ maxWidth: 720 }}>
         <Space size="large" wrap align="start">

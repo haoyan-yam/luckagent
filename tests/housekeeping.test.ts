@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { globToRegExp } from '../src/housekeeping/glob.js';
 import { readZipEntries } from '../src/housekeeping/zip-index.js';
 import { defaultConfig, validateConfig, type HousekeepingConfig } from '../src/housekeeping/config.js';
-import { archiveTargetStatus } from '../src/housekeeping/actions.js';
+import { archiveTargetStatus, trashBatchDir, trashRoot } from '../src/housekeeping/actions.js';
 import { HousekeepingService, localArchiveIndexPath, seriesKey } from '../src/housekeeping/service.js';
 import { SeenLedger, ledgerKey, ledgerPath } from '../src/housekeeping/ledger.js';
 import { emptyProtection, extractPathRefs, protectFromScripts } from '../src/housekeeping/protect.js';
@@ -152,10 +152,21 @@ describe('validateConfig', () => {
     expect(v.ok && v.config.rules.map((r) => r.trigger)).toEqual(['pressure', 'always']);
     expect(v.ok && v.config.pressure).toEqual({ startUsedPct: 70, stopUsedPct: 60 });
     const trashPressure = { ...old, rules: [{ ...old.rules[1], trigger: 'pressure' }] };
-    expect(validateConfig(trashPressure)).toMatchObject({ ok: false, error: expect.stringContaining('废纸篓') });
+    expect(validateConfig(trashPressure)).toMatchObject({ ok: false, error: expect.stringContaining('回收站') });
     expect(validateConfig({ ...old, pressure: { startUsedPct: 80, stopUsedPct: 78 } }).ok).toBe(false);
     expect(validateConfig({ ...old, pressure: { startUsedPct: 99, stopUsedPct: 70 } }).ok).toBe(false);
     expect(defaultConfig().rules.filter((r) => r.action === 'archive').every((r) => r.trigger === 'pressure')).toBe(true);
+  });
+
+  it('Trash retention: missing = 7 days, 0 turns it off, must be a whole number', () => {
+    const base = { schedule: { enabled: false, cron: '0 3 * * *' }, archiveRoot: '', rules: [] };
+    const v = validateConfig(base);
+    expect(v.ok && v.config.trash).toEqual({ keepDays: 7 });
+    expect(defaultConfig().trash).toEqual({ keepDays: 7 });
+    const off = validateConfig({ ...base, trash: { keepDays: 0 } });
+    expect(off.ok && off.config.trash.keepDays).toBe(0);
+    expect(validateConfig({ ...base, trash: { keepDays: 1.5 } }).ok).toBe(false);
+    expect(validateConfig({ ...base, trash: { keepDays: -1 } }).ok).toBe(false);
   });
 
   it('rejects dangerous roots, bad cron and zero-day rules', () => {
@@ -202,6 +213,7 @@ describe('HousekeepingService run', () => {
     schedule: { enabled: false, cron: '0 3 * * *' },
     archiveRoot,
     pressure: { startUsedPct: 80, stopUsedPct: 70 },
+    trash: { keepDays: 7 },
     alert: { enabled: false, bot: '', recipients: [], minFreeGB: 15 },
     rules: [
       { id: 'pkl', name: 'pkl', enabled: true, kind: 'files', root: '~/projects', include: ['*/work/**/*.pkl'], exclude: [], minAgeDays: 7, minSizeMB: 0, action: 'archive', trigger: 'always' },
@@ -245,6 +257,61 @@ describe('HousekeepingService run', () => {
     expect(svc.listRuns()[0]).toMatchObject({ id: run.id, dryRun: true });
   });
 
+  it('empties recycle-bin batches once they are keepDays old, marks their entries purged, leaves the rest', async () => {
+    const at = (daysAgo: number) => {
+      const d = new Date(NOW - daysAgo * DAY);
+      d.setHours(3, 0, 0, 0);
+      return d.getTime();
+    };
+    const oldBatch = trashBatchDir(at(7)); // same weekday last week → due today
+    const keptBatch = trashBatchDir(at(6));
+    put(join(oldBatch, 'projects__sep__inputs__a.zip'), 'AAAA');
+    put(join(oldBatch, 'projects__sep__inputs__b.zip'), 'BB');
+    put(join(keptBatch, 'projects__sep__inputs__c.zip'), 'C');
+    put(join(trashRoot(), '我的东西/x.txt'), 'mine'); // not a name we make
+    put(join(trashRoot(), 'report.pdf'), 'mine');
+    put(join(home, '.Trash/20200101-0300/y.txt'), 'system Trash'); // never ours
+    // The run that trashed into the old batch.
+    const runs = join(home, '.luckagent/housekeeping/runs');
+    const rec = {
+      id: '20261130-030000-abcd', trigger: 'schedule', dryRun: false, status: 'done', startedAt: at(7), finishedAt: at(7) + 1000,
+      rules: [], totals: { matched: 2, matchedBytes: 6, done: 2, doneBytes: 6, skipped: 0, errors: 0 }, trashDir: oldBatch,
+      entries: [{ ruleId: 'zip', path: join(home, 'projects/sep/inputs/a.zip'), size: 4, mtimeMs: at(9), status: 'trashed', dest: join(oldBatch, 'projects__sep__inputs__a.zip') }],
+    };
+    const { entries: _e, ...sum } = rec;
+    put(join(runs, `${rec.id}.json`), JSON.stringify(rec));
+    put(join(runs, `${rec.id}.sum.json`), JSON.stringify(sum));
+
+    const svc = new HousekeepingService(undefined, undefined, clock);
+    svc.saveConfig({ ...cfg(''), rules: [] });
+    const status = svc.trashStatus();
+    expect(status.map((b) => [b.dir, b.files, b.bytes])).toEqual([[oldBatch, 2, 6], [keptBatch, 1, 1]]);
+
+    const preview = await svc.run({ trigger: 'manual', dryRun: true });
+    expect(preview.trashPurge).toMatchObject({ keepDays: 7, files: 2, bytes: 6, batches: [{ dir: oldBatch, status: 'pending' }] });
+    expect(existsSync(oldBatch)).toBe(true);
+
+    // Only full runs empty the recycle bin.
+    await svc.run({ trigger: 'manual', dryRun: false, ruleIds: ['none'] });
+    expect(existsSync(oldBatch)).toBe(true);
+
+    const run = await svc.run({ trigger: 'schedule', dryRun: false });
+    expect(run.trashPurge?.batches).toEqual([expect.objectContaining({ dir: oldBatch, status: 'purged', files: 2 })]);
+    expect(existsSync(oldBatch)).toBe(false);
+    expect(existsSync(keptBatch)).toBe(true);
+    expect(existsSync(join(trashRoot(), '我的东西/x.txt'))).toBe(true);
+    expect(existsSync(join(trashRoot(), 'report.pdf'))).toBe(true);
+    expect(existsSync(join(home, '.Trash/20200101-0300/y.txt'))).toBe(true);
+    expect(svc.getRun(rec.id)!.entries[0]).toMatchObject({ status: 'purged', note: expect.stringContaining('彻底删除') });
+    await expect(svc.restore(rec.id)).resolves.toEqual([]);
+
+    // keepDays 0: nothing is ever deleted.
+    svc.saveConfig({ ...cfg(''), rules: [], trash: { keepDays: 0 } });
+    const off = await svc.run({ trigger: 'schedule', dryRun: false });
+    expect(off.trashPurge).toBeUndefined();
+    expect(existsSync(keptBatch)).toBe(true);
+  });
+
   it('archives with verification, trashes, and logs everything', async () => {
     seed();
     const archive = join(home, 'archive');
@@ -256,11 +323,12 @@ describe('HousekeepingService run', () => {
     expect(existsSync(join(home, 'projects/sep/work/old.pkl'))).toBe(false);
     expect(readFileSync(join(archive, 'projects/sep/work/old.pkl'), 'utf-8')).toBe('OLD');
     expect(readFileSync(join(archive, '归档清单.tsv'), 'utf-8')).toContain('projects/sep/work/old.pkl');
-    // trashed: moved into a per-run folder in ~/.Trash
+    // trashed: moved into a per-run folder in our recycle bin, not the system Trash
+    expect(existsSync(join(home, '.Trash'))).toBe(false);
     expect(existsSync(join(home, 'projects/sep/inputs/done.zip'))).toBe(false);
-    const trash = readdirSync(join(home, '.Trash'));
+    const trash = readdirSync(trashRoot());
     expect(trash).toHaveLength(1);
-    expect(readdirSync(join(home, '.Trash', trash[0])).sort()).toEqual([
+    expect(readdirSync(join(trashRoot(), trash[0])).sort()).toEqual([
       '.codex__sessions__2026__10__a.jsonl',
       'projects__sep__inputs__done.zip',
     ]);

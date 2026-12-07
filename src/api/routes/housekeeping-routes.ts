@@ -34,6 +34,7 @@ export const handleHousekeepingRoutes: RouteHandler = async (ctx, req, res, meth
       archive: archiveTargetStatus(config.archiveRoot),
       /** Each disk a pressure rule lives on, with its usage now. */
       pressure: svc.pressureStatus(),
+      trashBatches: svc.trashStatus(),
       /** A likely migration / restore that made many old files look new; null when none. */
       bulkChange: svc.getBulkChange(),
       /** Running bots that can send the alert notice. */

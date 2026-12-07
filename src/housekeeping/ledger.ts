@@ -104,7 +104,7 @@ export class SeenLedger {
     return Math.max(st.mtimeMs, first);
   }
 
-  /** A file put back from the archive / Trash counts as just arrived. */
+  /** A file put back from the archive / recycle bin counts as just arrived. */
   markFresh(abs: string, size: number, mtimeMs: number, now: number): void {
     this.data.entries[ledgerKey(abs, size, mtimeMs)] = [now, now];
     this.dirty = true;

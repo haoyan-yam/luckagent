@@ -6,12 +6,15 @@ import type { Logger } from '../utils/logger.js';
 import { nextCronOccurrence } from '../scheduler/cron-utils.js';
 import { housekeepingDir, readConfig, rootProblem, writeConfig, type AlertConfig, type AlertRecipient, type HousekeepingConfig, type HousekeepingRule } from './config.js';
 import { SeenLedger, type BulkChange } from './ledger.js';
-import { archiveFile, archiveTargetStatus, diskUsage, restoreFile, trashBatchDir, trashFile, type ActionResult } from './actions.js';
+import { archiveFile, archiveTargetStatus, diskUsage, folderSize, listTrashBatches, purgeTrashBatch, restoreFile, trashBatchDir, trashFile, type ActionResult } from './actions.js';
 import { buildProtection, protectedReason } from './protect.js';
 import { checkExtractedZip, isCodexExecSession, listMatches, ProjectFileIndex, ruleRoot, type Candidate } from './scan.js';
 
-/** deferred = would qualify, but a pressure rule's disk isn't full enough to need it (yet). */
-export type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored' | 'deferred';
+/**
+ * deferred = would qualify, but a pressure rule's disk isn't full enough to need it (yet).
+ * purged = was trashed, then deleted for good when its recycle-bin batch passed trash.keepDays.
+ */
+export type EntryStatus = 'pending' | 'archived' | 'trashed' | 'skipped' | 'error' | 'protected' | 'restored' | 'deferred' | 'purged';
 
 export interface RunEntry {
   ruleId: string;
@@ -68,6 +71,39 @@ export interface PressureStat {
 
 export type RunTrigger = 'manual' | 'schedule' | 'pressure';
 
+/** One recycle-bin batch folder that a run deleted for good (or, in a preview, would). */
+export interface TrashBatchStat {
+  dir: string;
+  /** When it went into the recycle bin. */
+  at: number;
+  files: number;
+  bytes: number;
+  status: 'pending' | 'purged' | 'error';
+  note?: string;
+}
+
+/** Emptying old recycle-bin batches, as done (or planned) by a full run. */
+export interface TrashPurgeStat {
+  keepDays: number;
+  /** Batches that went in before this are due. */
+  cutoff: number;
+  batches: TrashBatchStat[];
+  files: number;
+  bytes: number;
+  /** The recycle bin couldn't be read at all. */
+  error?: string;
+}
+
+/** A batch still in the recycle bin, and when a run will delete it (admin page). */
+export interface TrashBatchInfo {
+  dir: string;
+  at: number;
+  files: number;
+  bytes: number;
+  /** First day a full run deletes it; null = keepDays is 0. */
+  purgeFrom: number | null;
+}
+
 interface PoolItem {
   c: Candidate & { note?: string };
   rule: HousekeepingRule;
@@ -85,6 +121,7 @@ export interface RunSummary {
   rules: RuleSummary[];
   totals: { matched: number; matchedBytes: number; done: number; doneBytes: number; skipped: number; errors: number; protected?: number; protectedBytes?: number; deferred?: number; deferredBytes?: number };
   pressure?: PressureStat[];
+  trashPurge?: TrashPurgeStat;
   freeBefore?: number;
   freeAfter?: number;
   archiveRoot?: string;
@@ -340,10 +377,11 @@ export class HousekeepingService {
     if (run.status === 'failed') w.push(`执行失败：${run.error ?? '未知原因'}`);
     for (const r of run.rules) if (r.skippedReason) w.push(`「${r.name}」没有执行：${r.skippedReason}`);
     if (run.totals.errors >= ERROR_ALERT_THRESHOLD) w.push(`有 ${run.totals.errors} 个文件处理出错，详见执行记录`);
-    const eperm = run.entries.some((e) => e.status === 'error' && /EPERM|权限/.test(e.note ?? ''));
-    if (eperm) w.push('没有废纸篓权限：在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里给 node 授权');
     const lowDisk = run.freeAfter != null && run.freeAfter < cfg.alert.minFreeGB * GB;
     if (lowDisk) w.push(`清理后可用空间只有 ${fmtGB(run.freeAfter)}，低于提醒线 ${cfg.alert.minFreeGB}G`);
+    const tp = run.trashPurge;
+    if (tp?.error) w.push(`没能清理回收站里的旧批次：${tp.error}`);
+    for (const b of tp?.batches ?? []) if (b.status === 'error') w.push(`回收站批次 ${path.basename(b.dir)} 没删掉：${b.note ?? '未知原因'}`);
     for (const v of run.pressure ?? []) {
       const after = v.usedAfter ?? v.usedBefore - v.doneBytes;
       if (v.triggered && after > (v.totalBytes * v.startUsedPct) / 100) {
@@ -574,7 +612,7 @@ export class HousekeepingService {
         for (const c of matches) {
           if (stop()) break;
           i++;
-          run.phase = `${rule.action === 'archive' ? '归档' : '移到废纸篓'}「${rule.name}」 ${i}/${matches.length}`;
+          run.phase = `${rule.action === 'archive' ? '归档' : '移到回收站'}「${rule.name}」 ${i}/${matches.length}`;
           const res: ActionResult = rule.action === 'archive' ? await archiveFile(c, cfg.archiveRoot) : await trashFile(c, batchDir);
           this.applyResult(run, sum, ruleEntries[i - 1], c, res, cfg, batchDir);
         }
@@ -585,7 +623,10 @@ export class HousekeepingService {
         if (stop()) break;
         await this.drainPressure(run, vol, pools.get(vol) ?? [], cfg, archive.ok, stop);
       }
-      if (!stop() && !ruleIdsGiven) ledger.prune(this.now());
+      if (!stop() && !ruleIdsGiven) {
+        ledger.prune(this.now());
+        await this.purgeTrash(run, cfg);
+      }
       run.status = this.cancelRequested ? 'cancelled' : 'done';
     } catch (e) {
       run.status = 'failed';
@@ -841,6 +882,98 @@ export class HousekeepingService {
       sum.errors++;
     }
     recomputeTotals(run);
+  }
+
+  // ---------------- recycle bin retention ----------------
+
+  /** Start of the day before which recycle-bin batches are due: today's run deletes day D − keepDays and earlier. */
+  private trashCutoff(keepDays: number): number {
+    const d = new Date(this.now());
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() - keepDays + 1);
+    return d.getTime();
+  }
+
+  /** First day a full run deletes a batch that went in at `at`. */
+  private purgeDay(at: number, keepDays: number): number {
+    const d = new Date(at);
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() + keepDays);
+    return d.getTime();
+  }
+
+  /** Batches still in the recycle bin (admin page). Empty when it can't be read. */
+  trashStatus(): TrashBatchInfo[] {
+    const { keepDays } = readConfig().trash;
+    try {
+      return listTrashBatches().map((b) => ({ ...b, ...folderSize(b.dir), purgeFrom: keepDays > 0 ? this.purgeDay(b.at, keepDays) : null }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Delete recycle-bin batches older than trash.keepDays (a preview only lists
+   * them). Only folders this feature created are touched; files can't be put
+   * back afterwards, so their run-log entries are marked purged.
+   */
+  private async purgeTrash(run: RunRecord, cfg: HousekeepingConfig): Promise<void> {
+    const { keepDays } = cfg.trash;
+    if (keepDays <= 0) return;
+    const cutoff = this.trashCutoff(keepDays);
+    const stat: TrashPurgeStat = { keepDays, cutoff, batches: [], files: 0, bytes: 0 };
+    run.trashPurge = stat;
+    let due: ReturnType<typeof listTrashBatches>;
+    try {
+      // Never this run's own batch, whatever the clock says.
+      const own = trashBatchDir(run.startedAt);
+      due = listTrashBatches().filter((b) => b.at < cutoff && b.dir !== own);
+    } catch (e) {
+      stat.error = (e as Error).message;
+      return;
+    }
+    for (const b of due) {
+      const size = folderSize(b.dir);
+      const item: TrashBatchStat = { dir: b.dir, at: b.at, ...size, status: 'pending' };
+      stat.batches.push(item);
+      stat.files += size.files;
+      stat.bytes += size.bytes;
+      if (run.dryRun) continue;
+      run.phase = `彻底删除 ${keepDays} 天前移到回收站的文件（${path.basename(b.dir)}）`;
+      const res = await purgeTrashBatch(b.dir);
+      if (res.ok) {
+        item.status = 'purged';
+        this.markPurged(b.dir);
+      } else {
+        item.status = 'error';
+        item.note = res.note;
+      }
+    }
+    if (!run.dryRun && stat.batches.length) {
+      const done = stat.batches.filter((b) => b.status === 'purged');
+      this.logger?.info({ runId: run.id, batches: done.length, files: done.reduce((n, b) => n + b.files, 0) }, 'housekeeping: old recycle-bin batches deleted');
+    }
+  }
+
+  /** Entries of every run that trashed into `dir` can no longer be restored. */
+  private markPurged(dir: string): void {
+    const key = dir.normalize('NFC');
+    const inside = key + path.sep;
+    const when = new Date(this.now()).toLocaleString('zh-CN', { hour12: false });
+    for (const sum of this.listRuns(KEEP_RUNS + KEEP_PREVIEWS)) {
+      if (sum.dryRun || sum.trashDir?.normalize('NFC') !== key || sum.id === this.current?.id) continue;
+      const rec = this.getRun(sum.id);
+      if (!rec) continue;
+      let changed = false;
+      for (const e of rec.entries) {
+        if (e.status === 'trashed' && e.dest?.normalize('NFC').startsWith(inside)) {
+          e.status = 'purged';
+          e.note = `已从回收站彻底删除（${when}）`;
+          changed = true;
+        }
+      }
+      if (changed) this.persist(rec);
+    }
   }
 
   /**
