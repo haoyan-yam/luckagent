@@ -24,13 +24,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # `tsc --noEmit` on the root tsconfig checked nothing: it is a
+      # `files: []` shell with project references, which only `tsc -b`
+      # follows. `npm run typecheck` builds every referenced project and also
+      # checks the test suites and the admin console.
       - name: Type check
-        run: npx tsc --noEmit
+        run: npm run typecheck
 
       # Workspace test suites (packages/cli, metamemory, skill-hub) import the
       # compiled entry of these thin libraries (@luckagent/cli-core etc.,
-      # exports -> dist/). `tsc --noEmit` above does not emit, so build them
-      # before running tests or the imports fail to resolve.
+      # exports -> dist/). Build them explicitly before running tests so the
+      # imports resolve regardless of how the type-check step emits.
       - name: Build workspace libraries
         run: npm run build -w @luckagent/cli-core -w @luckagent/metamemory -w @luckagent/skill-hub
 

@@ -24,6 +24,7 @@ function buildHandler() {
   const notices: RecordedNotice[] = [];
   const session = {
     sessionId: undefined,
+    model: undefined as string | undefined,
     workingDirectory: '/tmp',
     lastUsed: Date.now(),
     cumulativeTokens: 0,

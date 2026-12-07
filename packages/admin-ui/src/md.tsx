@@ -14,7 +14,7 @@ function sanitizeUrls(html: string): string {
     for (const attr of ['href', 'src']) {
       const raw = el.getAttribute(attr);
       if (raw === null) continue;
-      let ok = false;
+      let ok: boolean;
       try {
         ok = SAFE_PROTOCOLS.has(new URL(raw, window.location.href).protocol);
       } catch {

@@ -165,7 +165,7 @@ describe('admin model connection lifecycle', () => {
     let status = 0;
     let result = '';
     const res = { writeHead(code: number) { status = code; }, end(value: string) { result = value; } };
-    const work = handleModelConnectionRoutes({ botsConfigPath: file, registry: { listRegistered: () => running } } as RouteContext, req as unknown as IncomingMessage, res as unknown as ServerResponse, method, `/admin/api/model-connections${suffix}`);
+    const work = handleModelConnectionRoutes({ botsConfigPath: file, registry: { listRegistered: () => running } } as unknown as RouteContext, req as unknown as IncomingMessage, res as unknown as ServerResponse, method, `/admin/api/model-connections${suffix}`);
     req.end(body === undefined ? '' : JSON.stringify(body));
     await work;
     return { status, data: JSON.parse(result), raw: result };

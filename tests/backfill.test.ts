@@ -26,6 +26,6 @@ describe('restItemToEvent', () => {
     expect(ev.message.content).toBe('{"text":"@bot hi"}');
     expect(ev.message.mentions[0].id.open_id).toBe('ou_bot');
     expect(ev.sender.sender_id.open_id).toBe('ou_9');
-    expect(restItemToEvent({}, 'p2p').message.chat_type).toBe('p2p');
+    expect((restItemToEvent({}, 'p2p') as any).message.chat_type).toBe('p2p');
   });
 });

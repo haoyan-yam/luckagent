@@ -4,7 +4,7 @@ import { buildAgentTeamCardSnapshot } from '../src/agent-teams/card-snapshot.js'
 describe('buildAgentTeamCardSnapshot', () => {
   it('maps Luckagent Agent Team status into card teamState and backgroundEvents', () => {
     const snapshot = buildAgentTeamCardSnapshot({
-      team: { name: 'demo', status: 'active', createdAt: 1, updatedAt: 2 },
+      team: { name: 'demo', status: 'active', chatIds: [], displayChatIds: [], managedByConfig: false, createdAt: 1, updatedAt: 2 },
       agents: [
         { teamName: 'demo', name: 'lead', role: 'orchestrator', engine: 'claude', status: 'idle', createdAt: 1, updatedAt: 1 },
         { teamName: 'demo', name: 'reviewer', role: 'review', engine: 'deepseek', status: 'working', createdAt: 1, updatedAt: 1 },
@@ -39,7 +39,7 @@ describe('buildAgentTeamCardSnapshot', () => {
 
   it('keeps the card compact by hiding completed work and stale completed background runs', () => {
     const snapshot = buildAgentTeamCardSnapshot({
-      team: { name: 'demo', status: 'active', createdAt: 1, updatedAt: 2 },
+      team: { name: 'demo', status: 'active', chatIds: [], displayChatIds: [], managedByConfig: false, createdAt: 1, updatedAt: 2 },
       agents: [
         { teamName: 'demo', name: 'lead', role: 'orchestrator', engine: 'claude', status: 'idle', createdAt: 1, updatedAt: 1 },
       ],

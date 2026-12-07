@@ -16,7 +16,8 @@
     "build": "tsc -b",
     "pack:standalone": "bash scripts/pack.sh",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "typecheck": "tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "@luckagent/cli-core": "*",

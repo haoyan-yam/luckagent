@@ -110,9 +110,9 @@ describe('DocSync', () => {
     (docSync as any).client = mockClient;
 
     // Mock fetchDocument to return from our docs array
-    vi.spyOn(docSync as any, 'fetchDocument').mockImplementation(async (docId: string) => {
+    vi.spyOn(docSync as any, 'fetchDocument').mockImplementation((async (docId: string) => {
       return docs.find((d) => d.id === docId) || null;
-    });
+    }) as any);
   }
 
   it('reports not syncing initially', () => {

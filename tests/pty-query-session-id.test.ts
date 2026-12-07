@@ -124,7 +124,7 @@ describe('ptyQuery — session id reporting', () => {
     const res = await nextResult(it);
     expect(res.is_error).toBe(false);
     expect(res.session_id).toBe('new-id');
-    await q.dispose();
+    await q.dispose?.();
   });
 
   it('fresh fallback session: scanner reads from the start (startAtEnd=false)', async () => {
@@ -134,7 +134,7 @@ describe('ptyQuery — session id reporting', () => {
     });
     await settle();
     expect(ctl.scannerOpts?.startAtEnd).toBe(false);
-    await q.dispose();
+    await q.dispose?.();
   });
 
   it('genuine resume: scanner skips the existing transcript (startAtEnd=true)', async () => {
@@ -144,7 +144,7 @@ describe('ptyQuery — session id reporting', () => {
     });
     await settle();
     expect(ctl.scannerOpts?.startAtEnd).toBe(true);
-    await q.dispose();
+    await q.dispose?.();
   });
 
   it('claude exits before writing its transcript: error result carries NO session id', async () => {
@@ -227,7 +227,7 @@ describe('ptyQuery — how the stream ends', () => {
   it('dispose() (we asked it to stop) still ends the stream cleanly', async () => {
     const { q, it } = start({ next: { sessionId: 'live', jsonlPath: path.join(dir, 'live.jsonl') } });
     await settle();
-    await q.dispose();
+    await q.dispose?.();
     ctl.session!.fireExit(0); // the exit our own dispose caused
     await expect(drain(it)).resolves.toBe('clean');
   });

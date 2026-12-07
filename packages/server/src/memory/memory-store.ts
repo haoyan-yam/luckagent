@@ -97,11 +97,10 @@ export interface DocumentUpdateInput {
   folder_id?: string;
 }
 
-export interface FolderCreateInput {
-  name: string;
-  parent_id?: string;
-  path?: string;
-}
+/** Create by full path (name = last segment), or by name under a parent. */
+export type FolderCreateInput =
+  | { path: string; name?: string; parent_id?: string }
+  | { path?: undefined; name: string; parent_id?: string };
 
 function nowISO(): string {
   return new Date().toISOString();
@@ -297,6 +296,7 @@ export class MemoryStore {
       const parent = this.ensureFolderPath(parentPath);
       parentId = parent.id;
     } else {
+      if (!input.name) throw Object.assign(new Error('name_required'), { statusCode: 400 });
       name = input.name;
       parentId = input.parent_id || 'root';
       folderPath = this.computeFolderPath(parentId, name);

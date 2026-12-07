@@ -40,7 +40,7 @@ describe('voice reply config', () => {
   });
 
   it('honors per-bot enablement and max char config', () => {
-    const config = { ...makeConfig(), voiceReply: { enabled: true, maxChars: 123, provider: 'edge', summaryProvider: 'openai', summaryModel: 'gpt-test' } };
+    const config = { ...makeConfig(), voiceReply: { enabled: true, maxChars: 123, provider: 'edge' as const, summaryProvider: 'openai' as const, summaryModel: 'gpt-test' } };
     expect(isVoiceReplyEnabled(config)).toBe(true);
     expect(resolveVoiceReplyConfig(config).maxChars).toBe(123);
     expect(resolveVoiceReplyConfig(config).provider).toBe('edge');
