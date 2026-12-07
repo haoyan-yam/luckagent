@@ -1,6 +1,6 @@
 # Luckagent Workspace
 
-This workspace is managed by **Luckagent** — an AI assistant accessible via Feishu that runs the Claude Code or DeepSeek agent engine with full tool access. The bot's engine is configured per-bot in `bots.json` (`engine: "claude" | "deepseek"`).
+This workspace is managed by **Luckagent** — an AI assistant accessible via Feishu that runs the Claude Code, DeepSeek or MiniMax agent engine with full tool access. The bot's engine is configured per-bot in `bots.json` (`engine: "claude" | "deepseek" | "minimax"`).
 
 ## Available Skills
 
