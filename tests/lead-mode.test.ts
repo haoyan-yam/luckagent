@@ -78,6 +78,16 @@ describe('buildLeadModePrompt', () => {
     expect(noChecker).toContain('不要看其他成员的结果');
   });
 
+  it('has checker review batch outputs item by item and gives non-code acceptance steps', () => {
+    const p = buildLeadModePrompt('ds-v2', roster);
+    expect(p).toContain('**批量产出类**');
+    expect(p).toContain('必须派 checker 逐条核对');
+    expect(p).toContain('有问题的条目：编号 + 问题');
+    expect(p).toContain('非代码产出');
+    expect(p).toContain('总览图（contact sheet）');
+    expect(buildLeadModePrompt('ds-v2', [roster[0]])).toContain('最好再派一个成员逐条核对');
+  });
+
   it('falls back to the first member when there is no "worker"', () => {
     const p = buildLeadModePrompt('t', [{ name: 'coder', engine: 'deepseek' }]);
     expect(p).toContain('luckagent teams dispatch t coder "<标题>"');

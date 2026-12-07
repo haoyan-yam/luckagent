@@ -58,7 +58,11 @@ local Claude login (`modelConnection: "local"`).
 
 Lead-mode rules in short: don't redo members' work; dispatch everything at
 once; for inventory/search tasks also dispatch `checker` back-to-back (tell it
-not to read worker's results) and reconcile every column; run
+not to read worker's results) and reconcile every column; for batch outputs
+(many items each checkable: batch image crops, batch sheet rows, lists) have
+`checker` review every item after worker delivers and report only the failing
+ones; for docs/sheets/images check the request point by point, row counts and
+key columns, and view batch images as one contact sheet; run
 `luckagent teams wait` in the FOREGROUND in the same command as the dispatch
 (never `run_in_background`, never reply "waiting…" first — a reply produced
 after a background task returns does not reach the chat); merge all

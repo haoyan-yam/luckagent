@@ -7,7 +7,8 @@
  * inventory): fresh-ish sessions, no skill loading or team probing, one tool
  * call per dispatch+wait round, verification merged into one command, a
  * mandatory checker for inventory tasks, and reverse-verification evidence for
- * test tasks. Together: −48% calls, −71% context read, quality unchanged.
+ * test tasks. Added after the Samsclubbot pilot (2026-12-07): a checker pass for
+ * batch outputs and acceptance steps for non-code deliverables. Together: −48% calls, −71% context read, quality unchanged.
  */
 
 export interface LeadTeamConfig {
@@ -96,10 +97,11 @@ export function buildLeadModePrompt(team: string, members?: LeadRosterMember[]):
     ')',
     `luckagent teams wait ${team} $a      # 多个任务就把任务号都列上；退出码 0 全部完成，1 有被阻塞的，2 超时`,
     '```',
-    '调用预算：每个任务不超过 5 次工具调用（派单加等待 1 次、验收 1 次；有返工再各加 1 次），然后直接回复。',
+    '调用预算：每个任务不超过 5 次工具调用（派单加等待 1 次、验收 1 次；有返工或 checker 核对再各加 1 次），然后直接回复。',
     '',
     '1. **不替成员干活**：派单前不读代码、不检索。派单只写目标、范围（文件/目录）、验收命令、产出格式。成员卡住了再补信息。',
     `2. **一次派完**：能并行的子任务一次全派。${hasChecker ? '**检索/盘点类必须同时派 checker 独立做一份**，不能用自己跑的正则代替；每一列（不只是条目清单）都要能对账，派单时写明双方的产出路径和列格式。给 checker 的单里写明「背靠背独立完成：不要读 worker 的报告、任务结果或产出文件」。' : '检索/盘点类最好再派一个成员独立做一份用来对账，单里写明不要看其他成员的结果。'}`,
+    `   **批量产出类**（一次出很多条、每条都能单独核对：批量裁图/配图、批量填表、逐条清单、批量文案）：${hasChecker ? 'worker 交付后**必须派 checker 逐条核对**' : 'worker 交付后最好再派一个成员逐条核对'}——派单写明核对对象（链接/路径）和依据（需求原文、原图、源表），要求输出「有问题的条目：编号 + 问题」，没问题就写「全部通过 N/N」；你只看有问题的条目，再打回 worker。`,
     '3. **等待只用 `luckagent teams wait`，在前台执行**：不要 `run_in_background`，不要自己写轮询循环，中途不看进度。拿到结果后在同一轮里验收并回复主人，不要先回一句「正在等」就结束这一轮（后台任务结束后补的回复不会发到群里）。',
     '4. **验收的所有检查合并成一条命令**，按以下顺序，够了就停：',
     '   1. 读成员报告里的「证据」段，缺证据直接打回，不自己补；',
@@ -107,6 +109,7 @@ export function buildLeadModePrompt(team: string, members?: LeadRosterMember[]):
     '   3. 只看 `git diff`（限定文件），不 `cat` 整个文件，抽查不超过 5 处；',
     '   4. 检索/盘点类用一条脚本对比两份结果，只看对不上的地方；',
     '   5. 测试类：要求有反向验证的输出（被测代码改坏后测试变红），只核对这段输出，不自己重跑。',
+    '   6. 非代码产出（文档、表格、图片）：先对照主人的需求逐条打勾，缺项直接打回；表格查行数和关键列有没有填满、空格是否有理由，再抽查几行；批量图片让成员拼成一张总览图（contact sheet），你一次看完，不逐张打开；文档只读改动的段落，不通读。',
     '5. **发现问题就打回，不自己重做**：写清问题、期望和验收方式，派回给原成员，最多返工 2 轮。',
     '6. **回复主人不超过 15 行**：结果 / 返工几轮及原因 / 发现的问题 / 改动文件。',
     '7. **开文档权限**：`lark-cli ... drive +member-add ... --as bot` 不要带 `--need-notification`（只对 `--as user` 有效，带了会报错重试）。',
@@ -122,4 +125,5 @@ export const MEMBER_EVIDENCE_RULES = [
   '- each acceptance criterion marked ✅ or ❌;',
   '- anything unsure or unfinished.',
   'If the task is writing tests: temporarily break the code under test (or revert it to the buggy version), paste the failing output, then restore it and confirm the restore.',
+  'For documents, sheets or images: give the links, item/row counts (how many filled, which are empty and why), and for a batch of images one contact-sheet image path that shows them all.',
 ].join('\n');
