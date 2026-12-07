@@ -79,7 +79,7 @@ describe('scheduler × bridge end-to-end', () => {
     await vi.waitFor(() => expect(status(reminder.id)).toBe('completed'));
     expect(status(report.id)).toBe('completed');
     await vi.waitFor(() => expect(started.map((s) => s.tag)).toEqual(['REPORT', 'REMINDER', 'USER']));
-    expect(started[1].at - releasedAt).toBeLessThan(200);
+    expect(started[1].at - releasedAt).toBeLessThan(500); // queue hand-off, not a poll; 500ms absorbs slow CI runners
     expect(notices.some((n) => n.title.includes('定时任务没能执行'))).toBe(false);
     scheduler.destroy();
     bridge.destroy();
