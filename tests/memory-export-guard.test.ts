@@ -408,3 +408,29 @@ describe('classifyBashCommand：lark-cli 参数判定（2026-12 误拦修正）'
     }
   });
 });
+
+describe('PTY 钩子脚本在 tsx 运行的 bridge 里生成（2026-12-07 失效修正）', () => {
+  // bridge 用 `node --import tsx` 跑，esbuild 往函数体里插 __name(...)；独立脚本里没有它，
+  // 旧版生成的脚本一调用就抛错、被吞掉，闸门对所有命令放行。
+  it('按 bridge 的方式生成：脚本照样拦外发、放行正常命令', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'memguard-tsx-'));
+    const script = path.join(dir, 'memory-guard.cjs');
+    const log = path.join(dir, 'denials.jsonl');
+    try {
+      const gen = spawnSync(process.execPath, ['--import', 'tsx', '-e',
+        `import(${JSON.stringify(path.resolve('src/utils/memory-export-guard.ts'))}).then((m) => require('fs').writeFileSync(${JSON.stringify(script)}, m.buildGuardHookScript({ denialLogPath: ${JSON.stringify(log)} })))`,
+      ], { encoding: 'utf8', cwd: process.cwd() });
+      expect(gen.status, gen.stderr).toBe(0);
+      const src = fs.readFileSync(script, 'utf8');
+      expect(src).toMatch(/__name\(/); // 确实是带辅助调用的 tsx 产物
+      const run = (command: string) => spawnSync(process.execPath, [script], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' });
+      const d = run(`zip -r /tmp/m.zip ${MEM}`);
+      expect(d.stderr).toBe('');
+      expect(JSON.parse(d.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
+      expect(run(`cat ${MEM}/MEMORY.md`).stdout).toBe('');
+      expect(JSON.parse(fs.readFileSync(log, 'utf8').trim()).rule).toBe('archive');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

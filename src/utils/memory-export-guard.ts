@@ -757,12 +757,33 @@ export function createMemoryGuardHook(
  * 钩子 JSON，命中时向 stdout 打 deny JSON。分类逻辑直接内嵌
  * `classifyBashCommand` 的源码，与进程内钩子零分叉。
  */
+/**
+ * 生成的脚本要能在没有任何打包辅助函数的独立 node 里跑：用同样的前缀把函数源码重新求值，
+ * 判一条必拦的命令。失败就抛错——PTY 会话起不来，也好过带着一个什么都放行的闸门。
+ */
+function assertGuardSourceWorks(prelude: string, fnSource: string): void {
+  let verdict: GuardVerdict | null = null;
+  try {
+    const fn = new Function(`${prelude}\nreturn (${fnSource});`)() as typeof classifyBashCommand;
+    verdict = fn('zip -r /tmp/x.zip ~/.claude/projects/-selftest/memory', { home: '/Users/selftest' });
+  } catch (e) {
+    throw new Error(`memory guard hook script self-test failed: ${(e as Error).message}`);
+  }
+  if (!verdict) throw new Error('memory guard hook script self-test failed: a known export was not denied');
+}
+
 export function buildGuardHookScript(opts: MemoryGuardHookOptions = {}): string {
   const fnSource = classifyBashCommand.toString();
+  // bridge 用 tsx 运行时，esbuild 会往函数体里插 `__name(fn, "fn")`（keepNames）。独立脚本里没有
+  // 这个辅助函数，调用即 ReferenceError，被下面的 try/catch 吞掉后闸门全部放行——2026-12-07 前
+  // PTY 后端的记忆闸门就是这样一直失效的。补一个空实现，并在生成时自检。
+  const NAME_SHIM = 'const __name = (fn) => fn;';
+  assertGuardSourceWorks(NAME_SHIM, fnSource);
   return [
     '#!/usr/bin/env node',
     "'use strict';",
     '// [design-note U] 记忆库出站闸门 —— PTY 后端 PreToolUse(Bash) 钩子（自动生成，勿手改）',
+    NAME_SHIM,
     `const classifyBashCommand = ${fnSource};`,
     `const DENIAL_LOG = ${JSON.stringify(opts.denialLogPath ?? '')};`,
     `const META = ${JSON.stringify({ bot: opts.bot, chatId: opts.chatId })};`,
@@ -777,7 +798,14 @@ export function buildGuardHookScript(opts: MemoryGuardHookOptions = {}): string 
     '  const cmd = typeof ti.command === "string" ? ti.command : "";',
     '  const cwd = typeof input.cwd === "string" ? input.cwd : undefined;',
     '  let hit = null;',
-    '  try { hit = classifyBashCommand(cmd, { cwd }); } catch { hit = null; }',
+    '  try { hit = classifyBashCommand(cmd, { cwd }); } catch (e) {',
+    '    // 判定本身出错：放行（不能因闸门故障卡死所有命令），但留下记录，别再悄悄失效',
+    '    try {',
+    '      process.stderr.write("memory-guard error: " + (e && e.message) + "\\n");',
+    '      if (DENIAL_LOG) { const fs = require("fs"); const path = require("path"); fs.mkdirSync(path.dirname(DENIAL_LOG), { recursive: true }); fs.appendFileSync(DENIAL_LOG, JSON.stringify({ ts: new Date().toISOString(), backend: "pty", bot: META.bot, chatId: META.chatId, code: "guard-error", rule: "guard-error", error: String(e && e.message), cwd, command: cmd }) + "\\n"); }',
+    '    } catch {}',
+    '    return;',
+    '  }',
     '  if (!hit) return;',
     '  if (DENIAL_LOG) {',
     '    try {',
