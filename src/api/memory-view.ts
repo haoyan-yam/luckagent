@@ -66,7 +66,7 @@ export interface BotMemoryView {
 
 const LINK_RE = /\[([^\]]+)\]\(<?([^)\s>]+\.md)>?\)/g;
 const WIKI_RE = /\[\[([^\]\n]+)\]\]/g;
-const BARE_MD_RE = /(?:^|[\s(（:：,，、/|｜·])((?:\.\/)?[\w.\-]+\.md)(?=$|[\s)）,，、/|｜·;；。])/g;
+const BARE_MD_RE = /(?:^|[\s(（:：,，、/|｜·])((?:\.\/)?[\w.-]+\.md)(?=$|[\s)）,，、/|｜·;；。])/g;
 
 /**
  * `[[name]]` sub-references on one index line, as memory file names. Bots

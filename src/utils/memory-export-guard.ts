@@ -753,25 +753,25 @@ export function createMemoryGuardHook(
 }
 
 /**
- * PTY 后端：生成一份独立的 CommonJS 钩子脚本（`node <script>`），从 stdin 读
- * 钩子 JSON，命中时向 stdout 打 deny JSON。分类逻辑直接内嵌
- * `classifyBashCommand` 的源码，与进程内钩子零分叉。
- */
-/**
  * 生成的脚本要能在没有任何打包辅助函数的独立 node 里跑：用同样的前缀把函数源码重新求值，
  * 判一条必拦的命令。失败就抛错——PTY 会话起不来，也好过带着一个什么都放行的闸门。
  */
 function assertGuardSourceWorks(prelude: string, fnSource: string): void {
-  let verdict: GuardVerdict | null = null;
+  let verdict: GuardVerdict | null;
   try {
     const fn = new Function(`${prelude}\nreturn (${fnSource});`)() as typeof classifyBashCommand;
     verdict = fn('zip -r /tmp/x.zip ~/.claude/projects/-selftest/memory', { home: '/Users/selftest' });
   } catch (e) {
-    throw new Error(`memory guard hook script self-test failed: ${(e as Error).message}`);
+    throw new Error(`memory guard hook script self-test failed: ${(e as Error).message}`, { cause: e });
   }
   if (!verdict) throw new Error('memory guard hook script self-test failed: a known export was not denied');
 }
 
+/**
+ * PTY 后端：生成一份独立的 CommonJS 钩子脚本（`node <script>`），从 stdin 读
+ * 钩子 JSON，命中时向 stdout 打 deny JSON。分类逻辑直接内嵌
+ * `classifyBashCommand` 的源码，与进程内钩子零分叉。
+ */
 export function buildGuardHookScript(opts: MemoryGuardHookOptions = {}): string {
   const fnSource = classifyBashCommand.toString();
   // bridge 用 tsx 运行时，esbuild 会往函数体里插 `__name(fn, "fn")`（keepNames）。独立脚本里没有
