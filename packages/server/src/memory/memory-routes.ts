@@ -94,13 +94,16 @@ export function listDocuments(store: MemoryStore, query: URLSearchParams, cred: 
   if (folderId && isHiddenIdOrPath(store, folderId, 'folder')) {
     return { status: 200, body: { documents: [] } };
   }
-  const docs = store.listDocuments({
+  const page = store.listDocumentsPage({
     folder_id: folderId,
     prefix,
     limit: query.get('limit') ? parseInt(query.get('limit')!, 10) : undefined,
     offset: query.get('offset') ? parseInt(query.get('offset')!, 10) : undefined,
-  }, cred).filter((d) => !isHiddenFromMemoryView(d.path));
-  return { status: 200, body: { documents: docs } };
+  }, cred);
+  const docs = page.documents.filter((d) => !isHiddenFromMemoryView(d.path));
+  // has_more / next_offset: pages are cut before permission filtering, so a
+  // short page does not mean the end.
+  return { status: 200, body: { documents: docs, has_more: page.hasMore, next_offset: page.nextOffset } };
 }
 
 export function getDocument(store: MemoryStore, idOrPath: string, cred: Credential): RouteResult {
@@ -182,7 +185,7 @@ export function search(store: MemoryStore, query: URLSearchParams, cred: Credent
   const q = query.get('q');
   if (!q || !q.trim()) return err(400, 'q_required');
   const limit = parseInt(query.get('limit') || '20', 10) || 20;
-  const results = store.searchDocuments(q, limit, cred).filter((r) => !isHiddenFromMemoryView(r.path));
+  const results = store.searchDocuments(q, limit, cred, (p) => !isHiddenFromMemoryView(p));
   return { status: 200, body: { results } };
 }
 

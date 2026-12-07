@@ -467,29 +467,42 @@ export class MemoryStore {
   }
 
   listDocuments(opts: { folder_id?: string; prefix?: string; limit?: number; offset?: number }, cred: Credential): DocumentSummary[] {
+    return this.listDocumentsPage(opts, cred).documents;
+  }
+
+  /**
+   * One page of documents plus whether more rows exist. `offset` / `limit`
+   * count stored rows; permission filtering happens after, so a page can hold
+   * fewer than `limit` documents (even none) while more remain — callers must
+   * page by `hasMore` / `nextOffset`, never by page size.
+   */
+  listDocumentsPage(
+    opts: { folder_id?: string; prefix?: string; limit?: number; offset?: number },
+    cred: Credential,
+  ): { documents: DocumentSummary[]; hasMore: boolean; nextOffset: number } {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 500);
     const offset = Math.max(opts.offset ?? 0, 0);
 
     let rows: RawDocRow[];
     if (opts.folder_id) {
       const folder = this.findFolderById(opts.folder_id);
-      if (!folder || !canReadPath(cred, folder.path)) return [];
+      if (!folder || !canReadPath(cred, folder.path)) return { documents: [], hasMore: false, nextOffset: offset };
       rows = this.db.prepare(
-        'SELECT id, title, folder_id, path, content_type, tags, shared, created_by, created_at, updated_at FROM documents WHERE folder_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?',
+        'SELECT id, title, folder_id, path, content_type, tags, shared, created_by, created_at, updated_at FROM documents WHERE folder_id = ? ORDER BY updated_at DESC, id LIMIT ? OFFSET ?',
       ).all(opts.folder_id, limit, offset) as RawDocRow[];
     } else if (opts.prefix) {
       const p = normalizePath(opts.prefix);
       const like = p === '/' ? '%' : p + '%';
       rows = this.db.prepare(
-        'SELECT id, title, folder_id, path, content_type, tags, shared, created_by, created_at, updated_at FROM documents WHERE path = ? OR path LIKE ? ORDER BY updated_at DESC LIMIT ? OFFSET ?',
+        'SELECT id, title, folder_id, path, content_type, tags, shared, created_by, created_at, updated_at FROM documents WHERE path = ? OR path LIKE ? ORDER BY updated_at DESC, id LIMIT ? OFFSET ?',
       ).all(p, like, limit, offset) as RawDocRow[];
     } else {
       rows = this.db.prepare(
-        'SELECT id, title, folder_id, path, content_type, tags, shared, created_by, created_at, updated_at FROM documents ORDER BY updated_at DESC LIMIT ? OFFSET ?',
+        'SELECT id, title, folder_id, path, content_type, tags, shared, created_by, created_at, updated_at FROM documents ORDER BY updated_at DESC, id LIMIT ? OFFSET ?',
       ).all(limit, offset) as RawDocRow[];
     }
 
-    return rows
+    const documents = rows
       .filter((r) => canReadDoc(cred, r.path, r.shared === 1))
       .map((r) => ({
         id: r.id,
@@ -503,6 +516,7 @@ export class MemoryStore {
         created_at: r.created_at,
         updated_at: r.updated_at,
       }));
+    return { documents, hasMore: rows.length === limit, nextOffset: offset + rows.length };
   }
 
   updateDocument(idOrPath: string, data: DocumentUpdateInput, cred: Credential): Document | null {
@@ -560,29 +574,46 @@ export class MemoryStore {
     return result.changes > 0;
   }
 
-  searchDocuments(query: string, limit: number, cred: Credential): SearchResult[] {
+  /**
+   * Full-text search returning up to `limit` documents the caller may read.
+   * Rows are scanned in rank order in batches and filtered as they come —
+   * cutting at `limit` BEFORE the permission filter (as before) returned a
+   * handful of results, or none, whenever other namespaces matched first.
+   * `include` lets the route drop further rows (hidden paths) the same way.
+   */
+  searchDocuments(query: string, limit: number, cred: Credential, include: (path: string) => boolean = () => true): SearchResult[] {
     const escaped = escapeFts5Query(query);
-    const rows = this.db.prepare(`
+    const want = Math.min(Math.max(limit, 1), 100);
+    const BATCH = 200;
+    const MAX_SCAN = 5000;
+    const stmt = this.db.prepare(`
       SELECT d.id, d.title, d.path, d.content_type, d.tags, d.shared, d.created_by, d.updated_at,
              snippet(documents_fts, 1, '<mark>', '</mark>', '...', 32) as snippet
       FROM documents_fts fts
       JOIN documents d ON d.id = fts.doc_id
       WHERE documents_fts MATCH ?
       ORDER BY rank
-      LIMIT ?
-    `).all(escaped, Math.min(Math.max(limit, 1), 100)) as RawSearchRow[];
-
-    return rows
-      .filter((r) => canReadDoc(cred, r.path, r.shared === 1))
-      .map((r) => ({
-        id: r.id, title: r.title, path: r.path,
-        content_type: normalizeStoredContentType(r.content_type),
-        snippet: r.snippet || '',
-        tags: parseTags(r.tags),
-        shared: r.shared === 1,
-        created_by: r.created_by || '',
-        updated_at: r.updated_at,
-      }));
+      LIMIT ? OFFSET ?
+    `);
+    const out: SearchResult[] = [];
+    for (let offset = 0; out.length < want && offset < MAX_SCAN; offset += BATCH) {
+      const rows = stmt.all(escaped, BATCH, offset) as RawSearchRow[];
+      for (const r of rows) {
+        if (!canReadDoc(cred, r.path, r.shared === 1) || !include(r.path)) continue;
+        out.push({
+          id: r.id, title: r.title, path: r.path,
+          content_type: normalizeStoredContentType(r.content_type),
+          snippet: r.snippet || '',
+          tags: parseTags(r.tags),
+          shared: r.shared === 1,
+          created_by: r.created_by || '',
+          updated_at: r.updated_at,
+        });
+        if (out.length >= want) break;
+      }
+      if (rows.length < BATCH) break;
+    }
+    return out;
   }
 
   getStats(): { document_count: number; folder_count: number } {

@@ -1,6 +1,7 @@
 import * as http from 'node:http';
 import { createAdminRuntimeState } from './admin-runtime-state.js';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import type { Logger } from '../utils/logger.js';
 import { loadAppConfig } from '../config.js';
@@ -13,7 +14,7 @@ import type { PeerManager } from './peer-manager.js';
 import { AsyncTaskStore } from './async-task-store.js';
 import { timingSafeStrEqual } from '../utils/timing-safe.js';
 import { setCrossCaller, verifyBearerViaLuckagentCore } from './cross-caller.js';
-import { rateLimiterFromEnv, resolveClientIp } from './request-rate-limiter.js';
+import { authLockoutKey, rateLimiterFromEnv, resolveClientIp } from './request-rate-limiter.js';
 import { IntentRouter } from './intent-router.js';
 import { CircuitBreaker } from './circuit-breaker.js';
 import { BudgetManager } from './budget-manager.js';
@@ -265,6 +266,15 @@ export function startApiServer(options: ApiServerOptions): http.Server {
     const isAdminStatic = url === '/' || url === '/admin' || (url.startsWith('/admin/') && !url.startsWith('/admin/api/'));
     if (secret && !isPublicHealth && !isAdminStatic) {
       const auth = req.headers.authorization;
+      const lockKey = authLockoutKey(req.socket.remoteAddress, req.headers['x-forwarded-for'], auth);
+      if (lockKey !== clientIp) {
+        const locked = rateLimiter.lockout(lockKey);
+        if (locked) {
+          res.setHeader('Retry-After', String(locked.retryAfterSec));
+          jsonResponse(res, locked.status, { error: 'Too Many Requests', reason: locked.reason });
+          return;
+        }
+      }
       const bearer = typeof auth === 'string' && /^Bearer\s+/i.test(auth)
         ? auth.replace(/^Bearer\s+/i, '')
         : undefined;
@@ -276,7 +286,7 @@ export function startApiServer(options: ApiServerOptions): http.Server {
       const rejectUnauthorized = () => {
         // Count this as a failed auth attempt; trips the per-IP lockout once the
         // threshold is crossed. The next request from this IP will see 429.
-        rateLimiter.recordAuthFailure(clientIp);
+        rateLimiter.recordAuthFailure(lockKey);
         jsonResponse(res, 401, { error: 'Unauthorized' });
       };
 
@@ -297,7 +307,7 @@ export function startApiServer(options: ApiServerOptions): http.Server {
       }
       // Successful auth — clear any accumulated failed-auth counter so a
       // legitimate client is never throttled by the backoff guard.
-      rateLimiter.recordAuthSuccess(clientIp);
+      rateLimiter.recordAuthSuccess(lockKey);
     }
 
     try {
@@ -430,7 +440,7 @@ function parseRelayContent(content: string): Record<string, any> | undefined {
   }
 }
 
-function watchAgentTeamsConfig(options: {
+export function watchAgentTeamsConfig(options: {
   botsConfigPath?: string;
   store: AgentTeamStore;
   logger: Logger;
@@ -450,7 +460,13 @@ function watchAgentTeamsConfig(options: {
     }, 250);
   };
   try {
-    const watcher = fs.watch(options.botsConfigPath, reload);
+    // Watch the DIRECTORY, not the file: bots.json is written atomically
+    // (tmp file + rename), which replaces the inode — a watch on the file
+    // itself went dead after the first save from the admin console.
+    const target = path.basename(options.botsConfigPath);
+    const watcher = fs.watch(path.dirname(options.botsConfigPath), (_event, filename) => {
+      if (filename === null || filename === undefined || filename.toString() === target) reload();
+    });
     watcher.unref?.();
     return watcher;
   } catch (err: any) {

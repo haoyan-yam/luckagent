@@ -50,6 +50,9 @@ export interface DocSyncConfig {
 const DEFAULT_THROTTLE_MS = 300;
 const WIKI_SPACE_NAME = 'MetaMemory';
 
+/** Blocks removed per batchDelete call. */
+const DELETE_BATCH = 500;
+
 export class DocSync {
   private client: lark.Client;
   private store: SyncStore;
@@ -338,7 +341,7 @@ export class DocSync {
     // Filter to only root-folder docs to avoid double-traversal with child folders.
     const folderId = isRoot ? undefined : node.id;
     try {
-      const docs = await this.memoryClient.listDocuments(folderId, 200);
+      const docs = await this.memoryClient.listAllDocuments(folderId);
       const parentNodeToken = this.resolveFolderNodeToken(node.id);
 
       for (const docSummary of docs) {
@@ -471,35 +474,43 @@ export class DocSync {
   }
 
   private async updateDocumentContent(feishuDocId: string, doc: FullDocument): Promise<void> {
-    // Delete existing blocks first, then rewrite
-    try {
-      // Get existing blocks
-      const resp = await this.client.docx.v1.documentBlockChildren.get({
+    // Clear ALL existing top-level blocks, then rewrite. Any failure aborts
+    // the update (the caller records an error and the next sync retries):
+    // writing on top of a half-cleared page duplicated content.
+    const total = await this.countTopLevelBlocks(feishuDocId);
+    let remaining = total;
+    while (remaining > 0) {
+      const n = Math.min(remaining, DELETE_BATCH);
+      await this.client.docx.v1.documentBlockChildren.batchDelete({
         path: { document_id: feishuDocId, block_id: feishuDocId },
-        params: { page_size: 500 },
+        data: { start_index: 0, end_index: n },
       });
-      const children = (resp.data as any)?.items || [];
-
-      // Delete all existing child blocks
-      if (children.length > 0) {
-        const blockIds = children.map((b: any) => b.block_id).filter(Boolean);
-        if (blockIds.length > 0) {
-          await this.client.docx.v1.documentBlockChildren.batchDelete({
-            path: { document_id: feishuDocId, block_id: feishuDocId },
-            data: {
-              start_index: 0,
-              end_index: blockIds.length,
-            },
-          });
-          await this.throttle();
-        }
-      }
-    } catch (err: any) {
-      this.logger.warn({ err: err.msg || err.message, docId: feishuDocId }, 'Failed to clear old blocks, will try writing anyway');
+      remaining -= n;
+      await this.throttle();
+    }
+    const left = await this.countTopLevelBlocks(feishuDocId);
+    if (left > 0) {
+      throw new Error(`could not clear the wiki page before rewriting (${left} of ${total} blocks left)`);
     }
 
-    // Write new content
     await this.writeDocumentContent(feishuDocId, doc);
+  }
+
+  /** Number of direct children of the page block, across every result page. */
+  private async countTopLevelBlocks(feishuDocId: string): Promise<number> {
+    let count = 0;
+    let pageToken: string | undefined;
+    for (let guard = 0; guard < 200; guard++) {
+      const resp = await this.client.docx.v1.documentBlockChildren.get({
+        path: { document_id: feishuDocId, block_id: feishuDocId },
+        params: { page_size: 500, ...(pageToken ? { page_token: pageToken } : {}) },
+      });
+      const data = (resp as any)?.data ?? {};
+      count += (data.items ?? []).length;
+      if (!data.has_more || !data.page_token) return count;
+      pageToken = data.page_token;
+    }
+    return count;
   }
 
   private buildDocumentMarkdown(doc: FullDocument): string {
@@ -538,10 +549,13 @@ export class DocSync {
           // Note: We don't delete the wiki page itself to avoid data loss.
           // The orphaned page can be manually cleaned up.
         }
-      } catch {
-        // If we can't fetch, assume it's deleted
-        this.store.deleteDocMapping(mapping.memoryDocId);
-        if (result) result.deleted++;
+      } catch (err) {
+        // Couldn't ask (network / 5xx / auth): NOT evidence of deletion.
+        // Keep every mapping and stop — dropping them made the next sync
+        // recreate every wiki page as a duplicate.
+        this.logger.warn({ err, doc: mapping.memoryPath }, 'Sync cleanup: memory service unavailable — kept mappings, cleanup skipped');
+        if (result) result.errors.push(`cleanup skipped: ${(err as Error).message}`);
+        return;
       }
     }
   }

@@ -18,6 +18,7 @@ import {
 import { fmt } from '../lib/time';
 import { api } from '../api/client';
 import { usePoll } from '../hooks/usePoll';
+import { PollError } from '../components/PollError';
 import type { Overview, ScheduleTask } from '../api/types';
 
 const LABEL_PREFIX = 'group-summary:';
@@ -67,7 +68,7 @@ export default function GroupSummaryPage() {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
 
-  const { data: overview } = usePoll<Overview>(() => api.get('/admin/api/overview'), 30000);
+  const { data: overview, error } = usePoll<Overview>(() => api.get('/admin/api/overview'), 30000);
   const botNames = useMemo(() => (overview?.bots || []).map((b) => b.name), [overview]);
   // overview 每 30s 轮询一次会产生新数组；用名单字符串做依赖，名单不变就不重拉飞书
   const botKey = botNames.join('\n');
@@ -354,108 +355,111 @@ export default function GroupSummaryPage() {
   const unsetTotal = rows.filter((r) => r.status === 'unset').length;
 
   return (
-    <Card
-      title="群日报"
-      extra={
-        <Button onClick={() => botKey && loadAll(botKey.split('\n'))} loading={loadingChats}>
-          刷新群列表
-        </Button>
-      }
-    >
-      {errorBots.length > 0 && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={`${errorBots.length} 个 bot 无法拉取群列表：${errorBots.join('、')}`}
-          description={
-            <>
-              {errorBots.map((b) => (
-                <div key={b}>
-                  <Typography.Text code>{b}</Typography.Text> {chatErrors[b]}
-                </div>
-              ))}
-              <div>bot 需处于运行状态且飞书凭证有效（需要 im:chat:readonly 权限）；它已配置的日报仍会列出。</div>
-            </>
-          }
-        />
-      )}
-      {unsetTotal > 0 && (
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={`有 ${unsetTotal} 个群尚未配置日报——逐个「开启」或「忽略」后此提示消失。`}
-        />
-      )}
-      <Space wrap style={{ marginBottom: 12 }}>
-        <Input.Search
-          allowClear
-          placeholder="搜索群名 / chat_id"
-          style={{ width: 220 }}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
-        <Select
-          allowClear
-          showSearch
-          style={{ width: 180 }}
-          placeholder="全部 bot"
-          value={botFilter}
-          onChange={(v) => setBotFilter(v ?? null)}
-          options={botNames.map((n) => ({ value: n, label: n }))}
-        />
-        <Segmented<RowStatus | 'all'>
-          value={statusFilter}
-          onChange={setStatusFilter}
-          options={[
-            { value: 'all', label: `全部 (${searched.length})` },
-            ...STATUS_ORDER.map((s) => ({ value: s, label: `${STATUS_LABEL[s]} (${statusCounts[s]})` })),
-          ]}
-        />
-      </Space>
-      <Table
-        rowKey={(r) => `${r.botName}:${r.chatId}`}
-        dataSource={visibleRows}
-        columns={columns}
-        loading={loadingChats}
-        pagination={{ pageSize: 20 }}
-        size="small"
-        locale={{
-          emptyText: botNames.length === 0 ? '暂无 bot' : rows.length === 0 ? 'bot 们不在任何群里（先把 bot 拉进群）' : '没有符合筛选条件的群',
-        }}
-      />
-      <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
-        日报本质是 label 为 <Typography.Text code>group-summary:&lt;chatId&gt;</Typography.Text> 的周期任务
-        （也会出现在「定时任务」页），调度改动即时生效、无需重启；日报内容由 bot 在对应群会话里
-        用 lark-cli 拉取对应时段消息后生成并直接发群。忽略名单存于{' '}
-        <Typography.Text code>~/.luckagent/group-summary.json</Typography.Text>。
-      </Typography.Paragraph>
-
-      <Modal
-        title={editorTarget?.task ? `修改日报：${editorTarget?.name}` : `开启日报：${editorTarget?.name}`}
-        open={editorOpen}
-        onCancel={() => setEditorOpen(false)}
-        onOk={submitEditor}
-        confirmLoading={saving}
-        okText={editorTarget?.task ? '保存' : '开启'}
-        cancelText="取消"
-        width={640}
+    <>
+      <PollError error={error} />
+      <Card
+        title="群日报"
+        extra={
+          <Button onClick={() => botKey && loadAll(botKey.split('\n'))} loading={loadingChats}>
+            刷新群列表
+          </Button>
+        }
       >
-        <Form form={form} layout="vertical">
-          <Form.Item
-            name="cronExpr"
-            label="发送时间（cron 表达式）"
-            rules={[{ required: true, message: '必填' }]}
-            extra="默认每天 07:00（总结昨天全天）；时区取 .env 的 SCHEDULE_TIMEZONE"
-          >
-            <Input placeholder={DEFAULT_CRON} />
-          </Form.Item>
-          <Form.Item name="prompt" label="日报提示词模板" rules={[{ required: true, message: '必填' }]}>
-            <Input.TextArea rows={8} />
-          </Form.Item>
-        </Form>
-      </Modal>
-    </Card>
+        {errorBots.length > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message={`${errorBots.length} 个 bot 无法拉取群列表：${errorBots.join('、')}`}
+            description={
+              <>
+                {errorBots.map((b) => (
+                  <div key={b}>
+                    <Typography.Text code>{b}</Typography.Text> {chatErrors[b]}
+                  </div>
+                ))}
+                <div>bot 需处于运行状态且飞书凭证有效（需要 im:chat:readonly 权限）；它已配置的日报仍会列出。</div>
+              </>
+            }
+          />
+        )}
+        {unsetTotal > 0 && (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message={`有 ${unsetTotal} 个群尚未配置日报——逐个「开启」或「忽略」后此提示消失。`}
+          />
+        )}
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Input.Search
+            allowClear
+            placeholder="搜索群名 / chat_id"
+            style={{ width: 220 }}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <Select
+            allowClear
+            showSearch
+            style={{ width: 180 }}
+            placeholder="全部 bot"
+            value={botFilter}
+            onChange={(v) => setBotFilter(v ?? null)}
+            options={botNames.map((n) => ({ value: n, label: n }))}
+          />
+          <Segmented<RowStatus | 'all'>
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'all', label: `全部 (${searched.length})` },
+              ...STATUS_ORDER.map((s) => ({ value: s, label: `${STATUS_LABEL[s]} (${statusCounts[s]})` })),
+            ]}
+          />
+        </Space>
+        <Table
+          rowKey={(r) => `${r.botName}:${r.chatId}`}
+          dataSource={visibleRows}
+          columns={columns}
+          loading={loadingChats}
+          pagination={{ pageSize: 20 }}
+          size="small"
+          locale={{
+            emptyText: botNames.length === 0 ? '暂无 bot' : rows.length === 0 ? 'bot 们不在任何群里（先把 bot 拉进群）' : '没有符合筛选条件的群',
+          }}
+        />
+        <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
+          日报本质是 label 为 <Typography.Text code>group-summary:&lt;chatId&gt;</Typography.Text> 的周期任务
+          （也会出现在「定时任务」页），调度改动即时生效、无需重启；日报内容由 bot 在对应群会话里
+          用 lark-cli 拉取对应时段消息后生成并直接发群。忽略名单存于{' '}
+          <Typography.Text code>~/.luckagent/group-summary.json</Typography.Text>。
+        </Typography.Paragraph>
+
+        <Modal
+          title={editorTarget?.task ? `修改日报：${editorTarget?.name}` : `开启日报：${editorTarget?.name}`}
+          open={editorOpen}
+          onCancel={() => setEditorOpen(false)}
+          onOk={submitEditor}
+          confirmLoading={saving}
+          okText={editorTarget?.task ? '保存' : '开启'}
+          cancelText="取消"
+          width={640}
+        >
+          <Form form={form} layout="vertical">
+            <Form.Item
+              name="cronExpr"
+              label="发送时间（cron 表达式）"
+              rules={[{ required: true, message: '必填' }]}
+              extra="默认每天 07:00（总结昨天全天）；时区取 .env 的 SCHEDULE_TIMEZONE"
+            >
+              <Input placeholder={DEFAULT_CRON} />
+            </Form.Item>
+            <Form.Item name="prompt" label="日报提示词模板" rules={[{ required: true, message: '必填' }]}>
+              <Input.TextArea rows={8} />
+            </Form.Item>
+          </Form>
+        </Modal>
+      </Card>
+    </>
   );
 }

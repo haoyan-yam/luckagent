@@ -55,7 +55,7 @@ function createMockMemoryClient(docs: FullDocument[] = [], tree?: FolderTreeNode
     token: 'test-token',
     secret: 'test-token',
     listFolderTree: vi.fn().mockResolvedValue(tree || defaultTree),
-    listDocuments: vi.fn().mockResolvedValue(
+    listAllDocuments: vi.fn().mockResolvedValue(
       docs.map((d) => ({ id: d.id, title: d.title, path: d.path, folder_id: d.folder_id, tags: d.tags, created_at: d.created_at, updated_at: d.updated_at })),
     ),
     getDocument: vi.fn().mockImplementation(async (docId: string) => docs.find((d) => d.id === docId) || null),
@@ -206,10 +206,65 @@ describe('DocSync', () => {
 
     // Now remove the doc from MetaMemory
     (docSync as any).fetchDocument = vi.fn().mockResolvedValue(null);
-    mockMemory.listDocuments.mockResolvedValue([]);
+    mockMemory.listAllDocuments.mockResolvedValue([]);
 
     const result = await docSync.syncAll();
     expect(result.deleted).toBe(1);
+  });
+
+  it('a memory service hiccup during cleanup keeps every mapping (no mass re-create next sync)', async () => {
+    const doc = makeSampleDoc();
+    setup([doc]);
+    await docSync.syncAll();
+    mockMemory.listAllDocuments.mockResolvedValue([]);
+    (docSync as any).fetchDocument = vi.fn().mockRejectedValue(Object.assign(new Error('luckagent-core 503: down'), { status: 503 }));
+    const result = await docSync.syncAll();
+    expect(result.deleted).toBe(0);
+    expect(docSync.getStats().documentCount).toBe(1);
+  });
+
+  it('updating a page with more than 500 blocks clears all of them in batches before rewriting', async () => {
+    const doc = makeSampleDoc();
+    setup([doc]);
+    await docSync.syncAll();
+    // 1200 existing blocks over 3 pages, then empty after deletion
+    let cleared = false;
+    mockClient.docx.v1.documentBlockChildren.get.mockImplementation(async (req: any) => {
+      if (cleared) return { data: { items: [], has_more: false } };
+      const tok = req.params.page_token;
+      if (!tok) return { data: { items: Array(500).fill({}), has_more: true, page_token: 'p2' } };
+      if (tok === 'p2') return { data: { items: Array(500).fill({}), has_more: true, page_token: 'p3' } };
+      return { data: { items: Array(200).fill({}), has_more: false } };
+    });
+    mockClient.docx.v1.documentBlockChildren.batchDelete.mockImplementation(async () => { return { data: {} }; });
+    const del = mockClient.docx.v1.documentBlockChildren.batchDelete;
+    del.mockClear();
+    const origDelete = del.getMockImplementation();
+    let deleted = 0;
+    del.mockImplementation(async (req: any) => {
+      deleted += req.data.end_index - req.data.start_index;
+      if (deleted >= 1200) cleared = true;
+      return origDelete!(req);
+    });
+    doc.content = '# Changed';
+    const result = await docSync.syncAll();
+    expect(result.updated).toBe(1);
+    expect(del.mock.calls.map((c: any[]) => c[0].data.end_index)).toEqual([500, 500, 200]);
+  });
+
+  it('a page that cannot be cleared is not written on top of (no duplicated content)', async () => {
+    const doc = makeSampleDoc();
+    setup([doc]);
+    await docSync.syncAll();
+    mockClient.docx.v1.documentBlockChildren.get.mockResolvedValue({ data: { items: Array(3).fill({}), has_more: false } });
+    mockClient.docx.v1.documentBlockChildren.batchDelete.mockRejectedValue(new Error('rate limited'));
+    const create = mockClient.docx.v1.documentBlockChildren.create;
+    create.mockClear();
+    doc.content = '# Changed again';
+    const result = await docSync.syncAll();
+    expect(result.updated).toBe(0);
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it('finds existing wiki space by name', async () => {

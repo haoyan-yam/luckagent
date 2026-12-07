@@ -3,6 +3,7 @@ import { Button, Card, Popconfirm, Space, Table, Tag, Typography, message } from
 import { PlusOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { api } from '../api/client';
 import { usePoll } from '../hooks/usePoll';
+import { PollError } from '../components/PollError';
 import type { Overview, BotOverview } from '../api/types';
 import { RunStatusTag } from '../components/StatusTag';
 import BotFormDrawer from './BotFormDrawer';
@@ -16,7 +17,7 @@ export default function BotsPage({ onChanged }: { onChanged: () => void }) {
 
   // Overview merges bots.json entries with the running registry, so bots whose
   // startup failed (bad credentials etc.) still show up here — with a red tag.
-  const { data, refresh } = usePoll<Overview>(() => api.get('/admin/api/overview'), 10000);
+  const { data, error, refresh } = usePoll<Overview>(() => api.get('/admin/api/overview'), 10000);
   const bots = data?.bots || [];
 
   const testConnection = useCallback(async (name: string) => {
@@ -121,55 +122,58 @@ export default function BotsPage({ onChanged }: { onChanged: () => void }) {
   ];
 
   return (
-    <Card
-      title="机器人列表"
-      extra={
-        <Space>
-          <Button icon={<ThunderboltOutlined />} onClick={() => setWizardOpen(true)}>
-            飞书接入向导
-          </Button>
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            onClick={() => {
-              setEditing(null);
-              setDrawerOpen(true);
-            }}
-          >
-            新建机器人
-          </Button>
-        </Space>
-      }
-    >
-      <Table
-        rowKey="name"
-        dataSource={bots}
-        columns={columns}
-        pagination={false}
-        locale={{ emptyText: '还没有机器人 —— 点右上角「飞书接入向导」创建第一个' }}
-      />
-      <Typography.Paragraph type="secondary" style={{ marginTop: 16 }}>
-        提示：新增 / 修改 / 删除机器人都写入 <Typography.Text code>bots.json</Typography.Text>
-        ，需要重启桥接进程才会生效（顶栏「重启桥接」按钮）。凭证保存后以掩码显示，编辑时留空即保持不变。
-      </Typography.Paragraph>
+    <>
+      <PollError error={error} />
+      <Card
+        title="机器人列表"
+        extra={
+          <Space>
+            <Button icon={<ThunderboltOutlined />} onClick={() => setWizardOpen(true)}>
+              飞书接入向导
+            </Button>
+            <Button
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={() => {
+                setEditing(null);
+                setDrawerOpen(true);
+              }}
+            >
+              新建机器人
+            </Button>
+          </Space>
+        }
+      >
+        <Table
+          rowKey="name"
+          dataSource={bots}
+          columns={columns}
+          pagination={false}
+          locale={{ emptyText: '还没有机器人 —— 点右上角「飞书接入向导」创建第一个' }}
+        />
+        <Typography.Paragraph type="secondary" style={{ marginTop: 16 }}>
+          提示：新增 / 修改 / 删除机器人都写入 <Typography.Text code>bots.json</Typography.Text>
+          ，需要重启桥接进程才会生效（顶栏「重启桥接」按钮）。凭证保存后以掩码显示，编辑时留空即保持不变。
+        </Typography.Paragraph>
 
-      <BotFormDrawer
-        open={drawerOpen}
-        editing={editing}
-        onClose={() => setDrawerOpen(false)}
-        onSaved={() => {
-          onChanged();
-          void refresh();
-        }}
-      />
-      <FeishuWizard
-        open={wizardOpen}
-        onClose={() => setWizardOpen(false)}
-        onCreated={() => {
-          onChanged();
-          void refresh();
-        }}
-      />
-    </Card>
+        <BotFormDrawer
+          open={drawerOpen}
+          editing={editing}
+          onClose={() => setDrawerOpen(false)}
+          onSaved={() => {
+            onChanged();
+            void refresh();
+          }}
+        />
+        <FeishuWizard
+          open={wizardOpen}
+          onClose={() => setWizardOpen(false)}
+          onCreated={() => {
+            onChanged();
+            void refresh();
+          }}
+        />
+      </Card>
+    </>
   );
 }

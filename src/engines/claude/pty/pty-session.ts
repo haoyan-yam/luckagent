@@ -83,6 +83,9 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
   readonly jsonlPath: string;
 
   private term: IPty | null = null;
+  /** Resolves when the current claude process has exited. */
+  private exited: Promise<void> = Promise.resolve();
+  private markExited: () => void = () => {};
   private ring = '';
   /**
    * Headless terminal emulator fed the SAME PTY bytes as `ring`. Unlike the
@@ -159,21 +162,25 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
         return;
       }
       if (!cfg.projects || typeof cfg.projects !== 'object') cfg.projects = {};
-      const entry = (cfg.projects[cwd] && typeof cfg.projects[cwd] === 'object')
-        ? cfg.projects[cwd]
-        : (cfg.projects[cwd] = {});
+      // claude keys projects by the directory it actually runs in, i.e. the
+      // symlink-resolved path (/tmp/x → /private/tmp/x on macOS). Seed both.
+      const keys = new Set([cwd]);
+      try { keys.add(fs.realpathSync(cwd)); } catch { /* cwd may not exist yet */ }
+      const entries = [...keys].map((k) => (cfg.projects[k] && typeof cfg.projects[k] === 'object')
+        ? cfg.projects[k]
+        : (cfg.projects[k] = {}));
       // Two one-time dialogs would otherwise wedge a headless PTY on a fresh
       // machine: the per-folder trust prompt AND the --dangerously-skip-
       // permissions acceptance screen ("WARNING: Bypass Permissions mode",
       // default = "No, exit" — a fresh Mac mini died there in the field).
       // Both are plain flags in ~/.claude.json; pre-seed them exactly as an
       // interactive acceptance would.
-      const trustDone = entry.hasTrustDialogAccepted === true;
+      const trustDone = entries.every((e) => e.hasTrustDialogAccepted === true);
       const bypassDone = cfg.bypassPermissionsModeAccepted === true;
       if (trustDone && bypassDone) return; // nothing to seed
-      entry.hasTrustDialogAccepted = true;
+      for (const e of entries) e.hasTrustDialogAccepted = true;
       cfg.bypassPermissionsModeAccepted = true;
-      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      writeFileAtomic(cfgPath, JSON.stringify(cfg, null, 2));
       let verified = false;
       try {
         verified = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')).bypassPermissionsModeAccepted === true;
@@ -246,7 +253,9 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
       try { this.vt.write(data); } catch { /* ignore parser hiccups */ }
     });
 
+    this.exited = new Promise<void>((resolve) => { this.markExited = resolve; });
     this.term.onExit(({ exitCode, signal }) => {
+      this.markExited();
       this.log.info({ exitCode, signal }, 'pty-session: claude process exited');
       try {
         this.opts.onExit?.({ exitCode, signal });
@@ -298,6 +307,7 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
       throw new Error('pty-session: cannot type — session disposed');
     }
 
+    text = sanitizePtyPrompt(text);
     this.log.info({ len: text.length }, 'pty-session: typing prompt');
 
     // Type char-by-char into the PTY (interactive input). claude can exit
@@ -490,17 +500,73 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
     if (!this.term) return;
 
     this.log.info('pty-session: disposing');
-    this.term.write('\x03');
-    await sleep(300);
-    this.term.kill();
+    const term = this.term;
+    const waitExit = (ms: number) => Promise.race([this.exited.then(() => true), sleep(ms).then(() => false)]);
+    try { term.write('\x03'); } catch { /* already gone */ }
+    if (!(await waitExit(300))) {
+      try { term.kill(); } catch { /* already gone */ } // SIGHUP
+      // Confirm it is really gone: a claude that ignores SIGHUP would live on
+      // as an orphan (holding its session, MCP servers and memory) while the
+      // registry believes the slot is free.
+      if (!(await waitExit(DISPOSE_EXIT_WAIT_MS))) {
+        this.log.warn({ pid: term.pid }, 'pty-session: claude did not exit on SIGHUP — sending SIGKILL');
+        try { term.kill('SIGKILL'); } catch { /* already gone */ }
+        if (!(await waitExit(DISPOSE_EXIT_WAIT_MS))) {
+          this.log.error({ pid: term.pid }, 'pty-session: claude still running after SIGKILL');
+        }
+      }
+    }
     this.term = null;
     try { this.vt.dispose(); } catch { /* ignore */ }
   }
 }
+
+/** How long dispose() waits for claude to exit after each signal. */
+const DISPOSE_EXIT_WAIT_MS = 3000;
 
 /** Factory: create a PtyClaudeSession from options. */
 export function createPtyClaudeSession(
   options: PtyClaudeSessionOptions,
 ): IPtyClaudeSession {
   return new PtyClaudeSessionImpl(options);
+}
+
+/**
+ * Make chat text safe to TYPE into the claude TUI. The text is untrusted (any
+ * chat member wrote it) and goes in as raw keystrokes, so:
+ * - CR / CRLF become LF (Ctrl-J, a newline inside the input box) — a bare CR
+ *   is Enter and would submit half the prompt early;
+ * - ESC, Ctrl-C and every other C0/C1 control byte (except LF) are dropped —
+ *   they drive the TUI (interrupt, menus, escape sequences), they aren't text;
+ *   TAB becomes spaces (it triggers completion);
+ * - a leading `!` (bash mode: runs a shell command directly, outside the
+ *   tool-permission hooks) or `#` (memory shortcut) gets a space in front, so
+ *   it is sent to the model as ordinary text. `/` commands are left alone —
+ *   slash passthrough is a deliberate bridge feature.
+ */
+export function sanitizePtyPrompt(text: string): string {
+  let t = text.replace(/\r\n?/g, '\n').replace(/\t/g, '  ');
+  // eslint-disable-next-line no-control-regex
+  t = t.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+  if (/^[!#]/.test(t)) t = ' ' + t;
+  return t;
+}
+
+/**
+ * Replace `file` atomically (temp file in the same dir + rename), keeping its
+ * permission bits. ~/.claude.json holds the login / onboarding state of every
+ * claude process on the machine: a plain writeFileSync interrupted midway, or
+ * read by a starting claude mid-write, leaves a truncated file.
+ */
+function writeFileAtomic(file: string, data: string): void {
+  let mode = 0o600;
+  try { mode = fs.statSync(file).mode & 0o777; } catch { /* new file */ }
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(tmp, data, { mode });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
 }

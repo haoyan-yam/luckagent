@@ -25,6 +25,7 @@ import { DeleteOutlined, EyeOutlined, PlayCircleOutlined, PlusOutlined, StopOutl
 import { fmt } from '../lib/time';
 import { api } from '../api/client';
 import { usePoll } from '../hooks/usePoll';
+import { PollError } from '../components/PollError';
 import MemberPicker from '../components/MemberPicker';
 
 // ---------------------------------------------------------------- types
@@ -265,8 +266,8 @@ const runStatusTag = (r: RunSummary) => {
 // ---------------------------------------------------------------- page
 
 export default function HousekeepingPage() {
-  const { data, refresh } = usePoll<Status>(() => api.get('/admin/api/housekeeping'), 3000);
-  const { data: runsData, refresh: refreshRuns } = usePoll<{ runs: RunSummary[] }>(
+  const { data, error, refresh } = usePoll<Status>(() => api.get('/admin/api/housekeeping'), 3000);
+  const { data: runsData, error: runsError, refresh: refreshRuns } = usePoll<{ runs: RunSummary[] }>(
     () => api.get('/admin/api/housekeeping/runs?limit=100'),
     5000,
   );
@@ -548,298 +549,301 @@ export default function HousekeepingPage() {
   const cur = data?.current;
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Card
-        title="清理归档"
-        extra={
-          <Space>
-            {running ? (
-              <Button danger icon={<StopOutlined />} onClick={() => api.post('/admin/api/housekeeping/cancel').then(() => message.info('正在停止'))}>
-                停止
-              </Button>
-            ) : (
-              <>
-                <Button icon={<EyeOutlined />} onClick={() => startRun(true)}>
-                  预览全部
+    <>
+      <PollError error={error ?? runsError} />
+      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+        <Card
+          title="清理归档"
+          extra={
+            <Space>
+              {running ? (
+                <Button danger icon={<StopOutlined />} onClick={() => api.post('/admin/api/housekeeping/cancel').then(() => message.info('正在停止'))}>
+                  停止
                 </Button>
-                <Popconfirm
-                  title="按已启用的规则立即执行？"
-                  description="「磁盘紧张才执行」的归档规则只在磁盘用量超过开始线时归档；归档会先复制到硬盘并校验，再删本机文件"
-                  onConfirm={() => startRun(false)}
-                >
-                  <Button type="primary" icon={<PlayCircleOutlined />}>
-                    立即执行
+              ) : (
+                <>
+                  <Button icon={<EyeOutlined />} onClick={() => startRun(true)}>
+                    预览全部
                   </Button>
-                </Popconfirm>
-              </>
-            )}
-          </Space>
-        }
-      >
-        {cur && (
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 16 }}
-            message={`${cur.dryRun ? '预览' : '执行'}中：${cur.phase || '…'}`}
-            description={`已命中 ${cur.totals.matched} 个（${fmtBytes(cur.totals.matchedBytes)}）${cur.dryRun ? '' : `，已处理 ${cur.totals.done} 个（${fmtBytes(cur.totals.doneBytes)}）`}`}
-          />
-        )}
-        {data?.bulkChange && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginBottom: 16 }}
-            message="检测到大批文件同时「到本机」，可能是整机迁移或从备份恢复"
-            description={
-              <div>
-                <div>
-                  {fmt(data.bulkChange.from, 'MM-DD HH:mm')} – {fmt(data.bulkChange.to, 'MM-DD HH:mm')} 之间有 {data.bulkChange.files} 个文件（共记录{' '}
-                  {data.bulkChange.total} 个）第一次出现在本机，但它们的修改时间都早得多。如果这是迁移或恢复，这些文件的天数会被重新计算，要等很久才会被归档。
-                </div>
-                <Space style={{ marginTop: 8 }}>
-                  <Popconfirm title="这些文件改按修改时间计算天数？" onConfirm={() => ruleOnBulk('rebase')} disabled={running}>
-                    <Button size="small" type="primary" loading={bulkBusy} disabled={running}>
-                      是迁移 / 恢复，按修改时间算
+                  <Popconfirm
+                    title="按已启用的规则立即执行？"
+                    description="「磁盘紧张才执行」的归档规则只在磁盘用量超过开始线时归档；归档会先复制到硬盘并校验，再删本机文件"
+                    onConfirm={() => startRun(false)}
+                  >
+                    <Button type="primary" icon={<PlayCircleOutlined />}>
+                      立即执行
                     </Button>
                   </Popconfirm>
-                  <Button size="small" loading={bulkBusy} disabled={running} onClick={() => ruleOnBulk('dismiss')}>
-                    不是，这些文件确实是那时拿到的
-                  </Button>
-                </Space>
-              </div>
-            }
-          />
-        )}
-        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-          以下文件不会被处理，执行记录里标为「受保护」并写明原因：各 bot 记忆、CLAUDE.md、项目技能里提到的文件（长期规范类记忆和技能提到的目录整个保留）；近 60 天改过的脚本里用到的文件；勾选了「每个系列保留最新一版」的规则里，同一系列最新的那一版。文件的「天数」按最后一次修改或第一次出现在本机的时间算（较晚的那个），刚解压、刚拷来的素材不会被当成旧文件；整机迁移、从备份恢复不会让文件重新计时。「磁盘紧张才执行」的归档规则平时只扫描不归档，磁盘用量超过开始线时（定时执行时，或每小时检查发现时）从最旧的文件开始归档，降到停止线为止。
-        </Typography.Paragraph>
-        <Descriptions column={{ xs: 1, md: 2 }} size="small" bordered>
-          <Descriptions.Item label="本机磁盘">
-            {disk ? (
-              <div style={{ minWidth: 200 }}>
-                <Progress percent={usedPct} size="small" status={usedPct >= 90 ? 'exception' : 'normal'} />
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  剩余 {fmtBytes(disk.freeBytes)} / 共 {fmtBytes(disk.totalBytes)}
-                </Typography.Text>
-              </div>
-            ) : (
-              '—'
-            )}
-          </Descriptions.Item>
-          <Descriptions.Item label="归档硬盘">
-            {data?.archive.ok ? (
-              <span>
-                <Tag color="green">可用</Tag>剩余 {fmtBytes(data.archive.freeBytes)}
-              </span>
-            ) : (
-              <span>
-                <Tag color="red">不可用</Tag>
-                <Typography.Text type="secondary">{data?.archive.reason}（归档规则会跳过）</Typography.Text>
-              </span>
-            )}
-          </Descriptions.Item>
-          {(data?.pressure ?? []).map((v) => {
-            const used = pctOf(v.usedBefore, v.totalBytes);
-            return (
-              <Descriptions.Item key={v.root} label={`按需归档 · ${v.root}`} span={2}>
-                <Space wrap>
-                  {v.triggered ? <Tag color="red">已超过开始线</Tag> : <Tag color="green">未触发</Tag>}
-                  <span>
-                    所在磁盘用量 {used}%，超过 {v.startUsedPct}% 开始归档，降到 {v.stopUsedPct}% 停
-                  </span>
-                  {!cfg?.schedule.enabled && <Typography.Text type="warning">自动执行未开启，超过也不会自动归档</Typography.Text>}
-                </Space>
-              </Descriptions.Item>
-            );
-          })}
-          <Descriptions.Item label="回收站" span={2}>
-            {(() => {
-              const list = data?.trashBatches ?? [];
-              const keep = cfg?.trash?.keepDays ?? 7;
-              const head = keep > 0 ? `移到回收站的文件保留 ${keep} 天，之后由执行时彻底删除` : '不自动清空，移到回收站的文件会一直留着';
-              if (!list.length) return <span>{head}；目前回收站是空的</span>;
-              const files = list.reduce((n, b) => n + b.files, 0);
-              const bytes = list.reduce((n, b) => n + b.bytes, 0);
-              const next = list.find((b) => b.purgeFrom != null);
-              return (
+                </>
+              )}
+            </Space>
+          }
+        >
+          {cur && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={`${cur.dryRun ? '预览' : '执行'}中：${cur.phase || '…'}`}
+              description={`已命中 ${cur.totals.matched} 个（${fmtBytes(cur.totals.matchedBytes)}）${cur.dryRun ? '' : `，已处理 ${cur.totals.done} 个（${fmtBytes(cur.totals.doneBytes)}）`}`}
+            />
+          )}
+          {data?.bulkChange && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message="检测到大批文件同时「到本机」，可能是整机迁移或从备份恢复"
+              description={
+                <div>
+                  <div>
+                    {fmt(data.bulkChange.from, 'MM-DD HH:mm')} – {fmt(data.bulkChange.to, 'MM-DD HH:mm')} 之间有 {data.bulkChange.files} 个文件（共记录{' '}
+                    {data.bulkChange.total} 个）第一次出现在本机，但它们的修改时间都早得多。如果这是迁移或恢复，这些文件的天数会被重新计算，要等很久才会被归档。
+                  </div>
+                  <Space style={{ marginTop: 8 }}>
+                    <Popconfirm title="这些文件改按修改时间计算天数？" onConfirm={() => ruleOnBulk('rebase')} disabled={running}>
+                      <Button size="small" type="primary" loading={bulkBusy} disabled={running}>
+                        是迁移 / 恢复，按修改时间算
+                      </Button>
+                    </Popconfirm>
+                    <Button size="small" loading={bulkBusy} disabled={running} onClick={() => ruleOnBulk('dismiss')}>
+                      不是，这些文件确实是那时拿到的
+                    </Button>
+                  </Space>
+                </div>
+              }
+            />
+          )}
+          <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+            以下文件不会被处理，执行记录里标为「受保护」并写明原因：各 bot 记忆、CLAUDE.md、项目技能里提到的文件（长期规范类记忆和技能提到的目录整个保留）；近 60 天改过的脚本里用到的文件；勾选了「每个系列保留最新一版」的规则里，同一系列最新的那一版。文件的「天数」按最后一次修改或第一次出现在本机的时间算（较晚的那个），刚解压、刚拷来的素材不会被当成旧文件；整机迁移、从备份恢复不会让文件重新计时。「磁盘紧张才执行」的归档规则平时只扫描不归档，磁盘用量超过开始线时（定时执行时，或每小时检查发现时）从最旧的文件开始归档，降到停止线为止。
+          </Typography.Paragraph>
+          <Descriptions column={{ xs: 1, md: 2 }} size="small" bordered>
+            <Descriptions.Item label="本机磁盘">
+              {disk ? (
+                <div style={{ minWidth: 200 }}>
+                  <Progress percent={usedPct} size="small" status={usedPct >= 90 ? 'exception' : 'normal'} />
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    剩余 {fmtBytes(disk.freeBytes)} / 共 {fmtBytes(disk.totalBytes)}
+                  </Typography.Text>
+                </div>
+              ) : (
+                '—'
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label="归档硬盘">
+              {data?.archive.ok ? (
                 <span>
-                  {head}；现在有 {list.length} 批 · {files} 个 · {fmtBytes(bytes)}
-                  {next?.purgeFrom != null && (
-                    <Typography.Text type="secondary">
-                      {' '}
-                      （最早一批 {fmt(next.at, 'MM-DD')} 放入，{fmt(next.purgeFrom, 'MM-DD')} 起彻底删除）
-                    </Typography.Text>
-                  )}
+                  <Tag color="green">可用</Tag>剩余 {fmtBytes(data.archive.freeBytes)}
                 </span>
+              ) : (
+                <span>
+                  <Tag color="red">不可用</Tag>
+                  <Typography.Text type="secondary">{data?.archive.reason}（归档规则会跳过）</Typography.Text>
+                </span>
+              )}
+            </Descriptions.Item>
+            {(data?.pressure ?? []).map((v) => {
+              const used = pctOf(v.usedBefore, v.totalBytes);
+              return (
+                <Descriptions.Item key={v.root} label={`按需归档 · ${v.root}`} span={2}>
+                  <Space wrap>
+                    {v.triggered ? <Tag color="red">已超过开始线</Tag> : <Tag color="green">未触发</Tag>}
+                    <span>
+                      所在磁盘用量 {used}%，超过 {v.startUsedPct}% 开始归档，降到 {v.stopUsedPct}% 停
+                    </span>
+                    {!cfg?.schedule.enabled && <Typography.Text type="warning">自动执行未开启，超过也不会自动归档</Typography.Text>}
+                  </Space>
+                </Descriptions.Item>
               );
-            })()}
-          </Descriptions.Item>
-        </Descriptions>
+            })}
+            <Descriptions.Item label="回收站" span={2}>
+              {(() => {
+                const list = data?.trashBatches ?? [];
+                const keep = cfg?.trash?.keepDays ?? 7;
+                const head = keep > 0 ? `移到回收站的文件保留 ${keep} 天，之后由执行时彻底删除` : '不自动清空，移到回收站的文件会一直留着';
+                if (!list.length) return <span>{head}；目前回收站是空的</span>;
+                const files = list.reduce((n, b) => n + b.files, 0);
+                const bytes = list.reduce((n, b) => n + b.bytes, 0);
+                const next = list.find((b) => b.purgeFrom != null);
+                return (
+                  <span>
+                    {head}；现在有 {list.length} 批 · {files} 个 · {fmtBytes(bytes)}
+                    {next?.purgeFrom != null && (
+                      <Typography.Text type="secondary">
+                        {' '}
+                        （最早一批 {fmt(next.at, 'MM-DD')} 放入，{fmt(next.purgeFrom, 'MM-DD')} 起彻底删除）
+                      </Typography.Text>
+                    )}
+                  </span>
+                );
+              })()}
+            </Descriptions.Item>
+          </Descriptions>
 
-        <Form form={settingsForm} layout="inline" style={{ marginTop: 16, rowGap: 8 }}>
-          <Form.Item name="archiveRoot" label="归档目录" style={{ minWidth: 360 }}>
-            <Input placeholder="/Volumes/NAS/luckagent-archive" />
-          </Form.Item>
-          <Form.Item name="enabled" label="自动执行" valuePropName="checked" tooltip="总开关：按 cron 定时执行，以及每小时检查到磁盘用量超过开始线时自动执行">
-            <Switch />
-          </Form.Item>
-          <Form.Item name="cron" label="cron" rules={[{ required: true, message: '必填' }]} tooltip="分 时 日 月 周，例如 0 3 * * * 表示每天凌晨 3 点">
-            <Input style={{ width: 140 }} />
-          </Form.Item>
-          <Form.Item
-            name="startUsedPct"
-            label="开始归档"
-            rules={[{ required: true, message: '必填' }]}
-            tooltip="「磁盘紧张才执行」的归档规则：磁盘用量超过这个比例才开始归档"
-          >
-            <InputNumber min={50} max={98} addonAfter="%" style={{ width: 110 }} />
-          </Form.Item>
-          <Form.Item
-            name="stopUsedPct"
-            label="降到"
-            rules={[{ required: true, message: '必填' }]}
-            tooltip="归档到磁盘用量降到这个比例就停，比开始线至少低 5 个百分点，免得刚停又触发"
-          >
-            <InputNumber min={10} max={93} addonAfter="%" style={{ width: 110 }} />
-          </Form.Item>
-          <Form.Item
-            name="trashKeepDays"
-            label="回收站保留"
-            rules={[{ required: true, message: '必填' }]}
-            tooltip="「移到回收站」的文件放在 ~/.luckagent/housekeeping/回收站，满这么多天后执行时彻底删除（例如 7 天：今天删上周同一天放进去的）。删除后不能再恢复。0 = 不自动删除"
-          >
-            <InputNumber min={0} max={365} precision={0} addonAfter="天" style={{ width: 110 }} />
-          </Form.Item>
-          <Form.Item>
-            <Button onClick={onSaveSettings} loading={saving}>
-              保存设置
-            </Button>
-          </Form.Item>
-          <Form.Item>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {cfg?.schedule.enabled && data?.nextRunAt ? `下次定时执行 ${fmt(data.nextRunAt, 'MM-DD HH:mm')}` : '自动执行未开启'}
-            </Typography.Text>
-          </Form.Item>
-        </Form>
-      </Card>
-
-      <AlertCard status={data} saving={saving} onSave={(alert) => cfg && saveConfig({ ...cfg, alert }, '已保存提醒设置')} />
-
-      <Card
-        title="规则"
-        extra={
-          <Button icon={<PlusOutlined />} onClick={() => openEditor('new')}>
-            新增规则
-          </Button>
-        }
-      >
-        <Table rowKey="id" size="small" pagination={false} columns={ruleColumns} dataSource={cfg?.rules || []} loading={!data} />
-      </Card>
-
-      <Card title="执行记录">
-        <Table
-          rowKey="id"
-          size="small"
-          columns={runColumns}
-          dataSource={runsData?.runs || []}
-          loading={!runsData}
-          pagination={{ pageSize: 20, hideOnSinglePage: true }}
-        />
-      </Card>
-
-      <Modal
-        title={editing === 'new' ? '新增规则' : '编辑规则'}
-        open={!!editing}
-        onCancel={() => setEditing(null)}
-        onOk={onSaveRule}
-        confirmLoading={saving}
-        width={640}
-        destroyOnClose
-      >
-        <Form form={ruleForm} layout="vertical">
-          <Form.Item name="name" label="名称" rules={[{ required: true, message: '必填' }]}>
-            <Input />
-          </Form.Item>
-          <Space size="large" wrap>
-            <Form.Item name="kind" label="类型">
-              <Select style={{ width: 180 }} options={(Object.keys(KIND_LABEL) as RuleKind[]).map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+          <Form form={settingsForm} layout="inline" style={{ marginTop: 16, rowGap: 8 }}>
+            <Form.Item name="archiveRoot" label="归档目录" style={{ minWidth: 360 }}>
+              <Input placeholder="/Volumes/NAS/luckagent-archive" />
             </Form.Item>
-            <Form.Item name="action" label="处理方式">
-              <Radio.Group
-                options={[
-                  { value: 'archive', label: '归档到硬盘' },
-                  { value: 'trash', label: '移到回收站' },
-                ]}
-              />
-            </Form.Item>
-            <Form.Item name="enabled" label="启用" valuePropName="checked">
+            <Form.Item name="enabled" label="自动执行" valuePropName="checked" tooltip="总开关：按 cron 定时执行，以及每小时检查到磁盘用量超过开始线时自动执行">
               <Switch />
             </Form.Item>
-          </Space>
-          <Form.Item noStyle shouldUpdate={(a, b) => a.action !== b.action}>
-            {() =>
-              ruleForm.getFieldValue('action') === 'archive' ? (
-                <Form.Item
-                  name="trigger"
-                  label="什么时候执行"
-                  tooltip="磁盘紧张才执行：平时只扫描，磁盘用量超过开始线时，和同一块盘上的其他这类规则一起从最旧的文件开始归档，降到停止线为止"
-                >
-                  <Radio.Group
-                    options={[
-                      { value: 'pressure', label: `磁盘紧张才执行（超过 ${cfg?.pressure?.startUsedPct ?? 70}%）` },
-                      { value: 'always', label: '每次都执行' },
-                    ]}
-                  />
-                </Form.Item>
-              ) : (
-                <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
-                  移到回收站的规则每次都执行（要等保留期满彻底删除才腾出空间，不能按磁盘用量触发）。
-                </Typography.Paragraph>
-              )
-            }
-          </Form.Item>
-          <Form.Item noStyle shouldUpdate={(a, b) => a.kind !== b.kind}>
-            {() => (
-              <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
-                {KIND_HELP[ruleForm.getFieldValue('kind') as RuleKind]}
-              </Typography.Paragraph>
-            )}
-          </Form.Item>
-          <Form.Item name="root" label="目录" rules={[{ required: true, message: '必填' }]} tooltip="必须在用户目录下，例如 ~/projects">
-            <Input />
-          </Form.Item>
-          <Form.Item
-            name="include"
-            label="匹配（每行一个，相对上面的目录）"
-            rules={[{ required: true, message: '至少一行' }]}
-            tooltip="* 匹配一层里的任意名字，** 匹配任意多层，{a,b} 表示二选一。例：*/work/**/*.pkl"
-          >
-            <Input.TextArea autoSize={{ minRows: 2, maxRows: 6 }} placeholder="*/work/**/*.pkl" />
-          </Form.Item>
-          <Form.Item name="exclude" label="排除（每行一个，可留空）">
-            <Input.TextArea autoSize={{ minRows: 1, maxRows: 6 }} placeholder="**/*.{ttf,otf,ttc}" />
-          </Form.Item>
-          <Space size="large">
-            <Form.Item name="minAgeDays" label="超过几天没改" rules={[{ required: true, message: '必填' }]}>
-              <InputNumber min={1} addonAfter="天" />
+            <Form.Item name="cron" label="cron" rules={[{ required: true, message: '必填' }]} tooltip="分 时 日 月 周，例如 0 3 * * * 表示每天凌晨 3 点">
+              <Input style={{ width: 140 }} />
             </Form.Item>
-            <Form.Item name="minSizeMB" label="最小体积">
-              <InputNumber min={0} addonAfter="MB" />
+            <Form.Item
+              name="startUsedPct"
+              label="开始归档"
+              rules={[{ required: true, message: '必填' }]}
+              tooltip="「磁盘紧张才执行」的归档规则：磁盘用量超过这个比例才开始归档"
+            >
+              <InputNumber min={50} max={98} addonAfter="%" style={{ width: 110 }} />
             </Form.Item>
-          </Space>
-          <Form.Item
-            name="keepLatestPerSeries"
-            valuePropName="checked"
-            tooltip="同一文件夹里、名字只差数字的文件算一个系列（如 _arc_master_0831_1101.pkl 和 _0831_1108.pkl），最新的那一版永远不处理，给每周接着跑的任务当底稿"
-          >
-            <Checkbox>每个系列保留最新一版</Checkbox>
-          </Form.Item>
-        </Form>
-      </Modal>
+            <Form.Item
+              name="stopUsedPct"
+              label="降到"
+              rules={[{ required: true, message: '必填' }]}
+              tooltip="归档到磁盘用量降到这个比例就停，比开始线至少低 5 个百分点，免得刚停又触发"
+            >
+              <InputNumber min={10} max={93} addonAfter="%" style={{ width: 110 }} />
+            </Form.Item>
+            <Form.Item
+              name="trashKeepDays"
+              label="回收站保留"
+              rules={[{ required: true, message: '必填' }]}
+              tooltip="「移到回收站」的文件放在 ~/.luckagent/housekeeping/回收站，满这么多天后执行时彻底删除（例如 7 天：今天删上周同一天放进去的）。删除后不能再恢复。0 = 不自动删除"
+            >
+              <InputNumber min={0} max={365} precision={0} addonAfter="天" style={{ width: 110 }} />
+            </Form.Item>
+            <Form.Item>
+              <Button onClick={onSaveSettings} loading={saving}>
+                保存设置
+              </Button>
+            </Form.Item>
+            <Form.Item>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {cfg?.schedule.enabled && data?.nextRunAt ? `下次定时执行 ${fmt(data.nextRunAt, 'MM-DD HH:mm')}` : '自动执行未开启'}
+              </Typography.Text>
+            </Form.Item>
+          </Form>
+        </Card>
 
-      <RunDrawer runId={openRun} keepDays={cfg?.trash?.keepDays ?? 7} onClose={() => setOpenRun(null)} />
-    </Space>
+        <AlertCard status={data} saving={saving} onSave={(alert) => cfg && saveConfig({ ...cfg, alert }, '已保存提醒设置')} />
+
+        <Card
+          title="规则"
+          extra={
+            <Button icon={<PlusOutlined />} onClick={() => openEditor('new')}>
+              新增规则
+            </Button>
+          }
+        >
+          <Table rowKey="id" size="small" pagination={false} columns={ruleColumns} dataSource={cfg?.rules || []} loading={!data && !error} />
+        </Card>
+
+        <Card title="执行记录">
+          <Table
+            rowKey="id"
+            size="small"
+            columns={runColumns}
+            dataSource={runsData?.runs || []}
+            loading={!runsData && !runsError}
+            pagination={{ pageSize: 20, hideOnSinglePage: true }}
+          />
+        </Card>
+
+        <Modal
+          title={editing === 'new' ? '新增规则' : '编辑规则'}
+          open={!!editing}
+          onCancel={() => setEditing(null)}
+          onOk={onSaveRule}
+          confirmLoading={saving}
+          width={640}
+          destroyOnClose
+        >
+          <Form form={ruleForm} layout="vertical">
+            <Form.Item name="name" label="名称" rules={[{ required: true, message: '必填' }]}>
+              <Input />
+            </Form.Item>
+            <Space size="large" wrap>
+              <Form.Item name="kind" label="类型">
+                <Select style={{ width: 180 }} options={(Object.keys(KIND_LABEL) as RuleKind[]).map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+              </Form.Item>
+              <Form.Item name="action" label="处理方式">
+                <Radio.Group
+                  options={[
+                    { value: 'archive', label: '归档到硬盘' },
+                    { value: 'trash', label: '移到回收站' },
+                  ]}
+                />
+              </Form.Item>
+              <Form.Item name="enabled" label="启用" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Space>
+            <Form.Item noStyle shouldUpdate={(a, b) => a.action !== b.action}>
+              {() =>
+                ruleForm.getFieldValue('action') === 'archive' ? (
+                  <Form.Item
+                    name="trigger"
+                    label="什么时候执行"
+                    tooltip="磁盘紧张才执行：平时只扫描，磁盘用量超过开始线时，和同一块盘上的其他这类规则一起从最旧的文件开始归档，降到停止线为止"
+                  >
+                    <Radio.Group
+                      options={[
+                        { value: 'pressure', label: `磁盘紧张才执行（超过 ${cfg?.pressure?.startUsedPct ?? 70}%）` },
+                        { value: 'always', label: '每次都执行' },
+                      ]}
+                    />
+                  </Form.Item>
+                ) : (
+                  <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
+                    移到回收站的规则每次都执行（要等保留期满彻底删除才腾出空间，不能按磁盘用量触发）。
+                  </Typography.Paragraph>
+                )
+              }
+            </Form.Item>
+            <Form.Item noStyle shouldUpdate={(a, b) => a.kind !== b.kind}>
+              {() => (
+                <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
+                  {KIND_HELP[ruleForm.getFieldValue('kind') as RuleKind]}
+                </Typography.Paragraph>
+              )}
+            </Form.Item>
+            <Form.Item name="root" label="目录" rules={[{ required: true, message: '必填' }]} tooltip="必须在用户目录下，例如 ~/projects">
+              <Input />
+            </Form.Item>
+            <Form.Item
+              name="include"
+              label="匹配（每行一个，相对上面的目录）"
+              rules={[{ required: true, message: '至少一行' }]}
+              tooltip="* 匹配一层里的任意名字，** 匹配任意多层，{a,b} 表示二选一。例：*/work/**/*.pkl"
+            >
+              <Input.TextArea autoSize={{ minRows: 2, maxRows: 6 }} placeholder="*/work/**/*.pkl" />
+            </Form.Item>
+            <Form.Item name="exclude" label="排除（每行一个，可留空）">
+              <Input.TextArea autoSize={{ minRows: 1, maxRows: 6 }} placeholder="**/*.{ttf,otf,ttc}" />
+            </Form.Item>
+            <Space size="large">
+              <Form.Item name="minAgeDays" label="超过几天没改" rules={[{ required: true, message: '必填' }]}>
+                <InputNumber min={1} addonAfter="天" />
+              </Form.Item>
+              <Form.Item name="minSizeMB" label="最小体积">
+                <InputNumber min={0} addonAfter="MB" />
+              </Form.Item>
+            </Space>
+            <Form.Item
+              name="keepLatestPerSeries"
+              valuePropName="checked"
+              tooltip="同一文件夹里、名字只差数字的文件算一个系列（如 _arc_master_0831_1101.pkl 和 _0831_1108.pkl），最新的那一版永远不处理，给每周接着跑的任务当底稿"
+            >
+              <Checkbox>每个系列保留最新一版</Checkbox>
+            </Form.Item>
+          </Form>
+        </Modal>
+
+        <RunDrawer runId={openRun} keepDays={cfg?.trash?.keepDays ?? 7} onClose={() => setOpenRun(null)} />
+      </Space>
+    </>
   );
 }
 

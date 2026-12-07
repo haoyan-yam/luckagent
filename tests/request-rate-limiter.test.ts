@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  authLockoutKey,
   RequestRateLimiter,
   rateLimiterFromEnv,
   resolveClientIp,
@@ -174,5 +175,27 @@ describe('timingSafeStrEqual', () => {
     expect(timingSafeStrEqual(undefined, 'x')).toBe(false);
     expect(timingSafeStrEqual('x', null)).toBe(false);
     expect(timingSafeStrEqual(null, null)).toBe(false);
+  });
+});
+
+describe('authLockoutKey — local clients do not lock each other out', () => {
+  it('loopback callers are keyed per credential; remote callers per IP', () => {
+    const a = authLockoutKey('127.0.0.1', undefined, 'Bearer stale');
+    const b = authLockoutKey('127.0.0.1', undefined, 'Bearer good');
+    expect(a).not.toBe(b);
+    expect(a.startsWith('127.0.0.1#')).toBe(true);
+    expect(authLockoutKey('10.0.0.5', undefined, 'Bearer x')).toBe('10.0.0.5');
+    // A forwarded request is never treated as a direct local client.
+    expect(authLockoutKey('127.0.0.1', '1.2.3.4', 'Bearer x')).toBe('127.0.0.1');
+  });
+
+  it('a stale-secret client locks only itself', () => {
+    const rl = new RequestRateLimiter({ maxAuthFails: 3, windowMs: 60_000 });
+    const stale = authLockoutKey('127.0.0.1', undefined, 'Bearer stale');
+    const good = authLockoutKey('::1', undefined, 'Bearer good');
+    for (let i = 0; i < 3; i++) rl.recordAuthFailure(stale);
+    expect(rl.lockout(stale)?.reason).toBe('auth-lockout');
+    expect(rl.lockout(good)).toBeNull();
+    expect(rl.check('127.0.0.1')).toBeNull(); // the shared IP itself is not locked
   });
 });

@@ -25,7 +25,7 @@ interface FakeTerm {
   emit(data: string): void;
 }
 
-const fake: { variant: Variant; term: FakeTerm | null } = { variant: 'indexless', term: null };
+const fake: { variant: Variant; term: FakeTerm | null; ignoreHup?: boolean } = { variant: 'indexless', term: null };
 
 vi.mock('node-pty', () => ({
   spawn: (_file: string, args: string[]) => {
@@ -65,7 +65,12 @@ vi.mock('node-pty', () => ({
       onExit: (cb: (e: { exitCode: number }) => void) => {
         exitCb = cb;
       },
-      kill: () => {},
+      kills: [] as string[],
+      kill: (sig?: string) => {
+        (term.kills as string[]).push(sig ?? 'SIGHUP');
+        if (fake.ignoreHup && sig !== 'SIGKILL') return;
+        if (term.exitCode === null) { term.exitCode = 0; exitCb?.({ exitCode: 0 }); }
+      },
       write: (k: string) => {
         term.writes.push(k);
         if (!inDialog) return;
@@ -112,6 +117,7 @@ beforeEach(() => {
   cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pty-boot-cwd-'));
   process.env.HOME = home; // ensureFolderTrusted / claudeProjectsDir use os.homedir()
   fake.term = null;
+  fake.ignoreHup = false;
 });
 
 afterEach(() => {
@@ -216,5 +222,60 @@ describe('PtyClaudeSession — resume fallback', () => {
     expect(s.resumed).toBe(false);
     expect(fake.term!.args).toEqual(expect.arrayContaining(['--session-id', s.sessionId]));
     await s.dispose();
+  });
+});
+
+describe('sanitizePtyPrompt', () => {
+  it('keeps text and newlines, drops TUI control bytes, never enters bash/memory mode', async () => {
+    const { sanitizePtyPrompt } = await import('../src/engines/claude/pty/pty-session.js');
+    expect(sanitizePtyPrompt('第一行\n第二行')).toBe('第一行\n第二行');
+    expect(sanitizePtyPrompt('a\r\nb\rc')).toBe('a\nb\nc');
+    expect(sanitizePtyPrompt('x\x1b[2Jy\x03z\x7f')).toBe('x[2Jyz');
+    expect(sanitizePtyPrompt('!rm -rf ~')).toBe(' !rm -rf ~');
+    expect(sanitizePtyPrompt('# remember this')).toBe(' # remember this');
+    expect(sanitizePtyPrompt('/compact')).toBe('/compact');
+    expect(sanitizePtyPrompt('a\tb')).toBe('a  b');
+  });
+});
+
+describe('PtyClaudeSession — ~/.claude.json seeding', () => {
+  it('trusts both the given and the symlink-resolved cwd, keeps other state and the file mode', async () => {
+    fake.variant = 'indexless';
+    const cfg = path.join(home, '.claude.json');
+    fs.writeFileSync(cfg, JSON.stringify({ oauthAccount: { id: 'keep-me' }, projects: { '/other': { x: 1 } } }), { mode: 0o600 });
+    const link = path.join(home, 'link-cwd');
+    fs.symlinkSync(cwd, link);
+    const s = createPtyClaudeSession({ cwd: link, settingsPath: '/dev/null', logger: logger() }) as any;
+    const saved = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+    expect(saved.oauthAccount.id).toBe('keep-me');
+    expect(saved.projects['/other']).toEqual({ x: 1 });
+    expect(saved.projects[link].hasTrustDialogAccepted).toBe(true);
+    expect(saved.projects[fs.realpathSync(cwd)].hasTrustDialogAccepted).toBe(true);
+    expect(saved.bypassPermissionsModeAccepted).toBe(true);
+    expect(fs.statSync(cfg).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync(home).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    await s.dispose();
+  });
+});
+
+describe('PtyClaudeSession — dispose confirms the process is gone', () => {
+  it('escalates to SIGKILL when claude ignores SIGHUP', async () => {
+    fake.variant = 'indexless';
+    fake.ignoreHup = true;
+    const s = makeSession();
+    await new Promise((r) => setTimeout(r, 50));
+    const t = fake.term as any;
+    await s.dispose();
+    expect(t.kills).toEqual(['SIGHUP', 'SIGKILL']);
+    expect(t.exitCode).toBe(0);
+  }, 10_000);
+
+  it('a normal exit needs only SIGHUP', async () => {
+    fake.variant = 'indexless';
+    const s = makeSession();
+    await new Promise((r) => setTimeout(r, 50));
+    const t = fake.term as any;
+    await s.dispose();
+    expect(t.kills).toEqual(['SIGHUP']);
   });
 });

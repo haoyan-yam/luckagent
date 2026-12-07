@@ -38,7 +38,7 @@ PROJECTS_ROOT="${PROJECTS_ROOT:-~/projects}"
 echo ""
 info "将从本机移除 Luckagent（安装目录: ${LUCKAGENT_HOME}）"
 echo "  移除：PM2 进程 / 安装目录(含 .env、bots.json) / ~/.luckagent* 状态 / CLI / 随装技能"
-echo "  保留：~/projects 工作区与项目记忆、brew/node/pm2/lark-cli/claude 等共享工具"
+echo "  保留：~/projects 工作区与项目记忆、清理回收站里未到期的文件（移到家目录）、brew/node/pm2/lark-cli/claude 等共享工具"
 echo ""
 ask "确认卸载？" || { echo "已取消"; exit 0; }
 
@@ -54,7 +54,20 @@ if command -v pm2 &>/dev/null; then
 fi
 
 # 2) 状态目录
+# 清理功能的回收站里是用户自己的文件（未到保留期、本可恢复），不能跟着状态目录一起删：
+# 非空就整体挪到家目录下，告诉用户位置，由用户自己决定何时删除。
+RECYCLE="$HOME/.luckagent/housekeeping/回收站"
+if [[ -d "${RECYCLE}" ]] && [[ -n "$(ls -A "${RECYCLE}" 2>/dev/null)" ]]; then
+  KEEP="$HOME/Luckagent回收站-$(date +%Y%m%d-%H%M%S)"
+  if mv "${RECYCLE}" "${KEEP}"; then
+    success "清理回收站里还有可恢复的文件，已移到 ${KEEP}（确认不需要后自行删除）"
+  else
+    warn "无法移出清理回收站 ${RECYCLE}，为避免删掉你的文件，保留 ~/.luckagent 未删除"
+    SKIP_STATE_DIR=1
+  fi
+fi
 for d in "$HOME/.luckagent" "$HOME/.luckagent-core"; do
+  [[ "${d}" == "$HOME/.luckagent" && -n "${SKIP_STATE_DIR:-}" ]] && continue
   [[ -d "${d}" ]] && rm -rf "${d}" && success "已删除 ${d}"
 done
 

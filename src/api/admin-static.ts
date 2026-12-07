@@ -81,7 +81,11 @@ function send(res: http.ServerResponse, absPath: string, immutable: boolean, met
     res.end();
     return true;
   }
-  fs.createReadStream(absPath).pipe(res);
+  // A read error (file swapped by a rebuild, EACCES…) must not become an
+  // unhandled 'error' event — that would crash the whole bridge.
+  const stream = fs.createReadStream(absPath);
+  stream.on('error', () => res.destroy());
+  stream.pipe(res);
   return true;
 }
 

@@ -21,6 +21,7 @@ import { PlusOutlined } from '@ant-design/icons';
 import { fmt } from '../lib/time';
 import { api } from '../api/client';
 import { usePoll } from '../hooks/usePoll';
+import { PollError } from '../components/PollError';
 import type { Overview, ScheduleTask } from '../api/types';
 
 type TypeFilter = ScheduleTask['type'] | 'all';
@@ -51,7 +52,7 @@ export default function SchedulePage() {
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
 
-  const { data, refresh } = usePoll<{ tasks: ScheduleTask[]; recurringTasks: ScheduleTask[] }>(
+  const { data, error, refresh } = usePoll<{ tasks: ScheduleTask[]; recurringTasks: ScheduleTask[] }>(
     () => api.get('/api/schedule'),
     10000,
   );
@@ -188,152 +189,155 @@ export default function SchedulePage() {
   ];
 
   return (
-    <Card
-      title="定时任务"
-      extra={
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-          新建任务
-        </Button>
-      }
-    >
-      <Space wrap style={{ marginBottom: 12 }}>
-        <Segmented<TypeFilter>
-          value={typeFilter}
-          onChange={setTypeFilter}
-          options={[
-            { value: 'all', label: `全部类型 (${forType.length})` },
-            { value: 'recurring', label: `周期 (${countType('recurring')})` },
-            { value: 'one-time', label: `一次性 (${countType('one-time')})` },
-          ]}
-        />
-        <Select
-          allowClear
-          showSearch
-          style={{ width: 180 }}
-          placeholder="全部 bot"
-          value={botFilter}
-          onChange={(v) => setBotFilter(v ?? null)}
-          options={botOptions.map((n) => ({ value: n, label: n }))}
-        />
-        <Segmented<string>
-          value={statusFilter}
-          onChange={setStatusFilter}
-          options={[
-            { value: 'all', label: `全部状态 (${forStatus.length})` },
-            ...statusOptions.map((s) => ({ value: s, label: `${STATUS_LABEL[s] || s} (${countStatus(s)})` })),
-          ]}
-        />
-      </Space>
-      <Table
-        rowKey="id"
-        dataSource={visible}
-        columns={columns}
-        pagination={{ pageSize: 20 }}
-        size="small"
-        locale={{ emptyText: all.length === 0 ? '暂无定时任务' : '没有符合筛选条件的任务' }}
-      />
-      <Typography.Paragraph type="secondary">
-        任务持久化在 <Typography.Text code>~/.luckagent/scheduled-tasks.json</Typography.Text>
-        ，桥接重启后自动恢复；周期任务按 cron 表达式与时区（<Typography.Text code>SCHEDULE_TIMEZONE</Typography.Text>）计算下次触发。
-      </Typography.Paragraph>
-
-      <Modal
-        title={detail?.label ? `任务详情：${detail.label}` : '任务详情'}
-        open={!!detail}
-        onCancel={() => setDetail(null)}
-        footer={<Button onClick={() => setDetail(null)}>关闭</Button>}
-        width={720}
+    <>
+      <PollError error={error} />
+      <Card
+        title="定时任务"
+        extra={
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+            新建任务
+          </Button>
+        }
       >
-        {detail && (
-          <>
-            <Descriptions size="small" column={2} bordered style={{ marginBottom: 16 }}>
-              <Descriptions.Item label="类型">{detail.type === 'recurring' ? '周期' : '一次性'}</Descriptions.Item>
-              <Descriptions.Item label="状态">{statusTag(detail.status)}</Descriptions.Item>
-              <Descriptions.Item label="Bot">{detail.botName}</Descriptions.Item>
-              <Descriptions.Item label="目标会话">
-                <Typography.Text copyable style={{ fontSize: 12 }}>
-                  {detail.chatId}
-                </Typography.Text>
-              </Descriptions.Item>
-              {detail.type === 'recurring' ? (
-                <>
-                  <Descriptions.Item label="cron">
-                    <Typography.Text code>{detail.cronExpr}</Typography.Text>
-                    {detail.timezone ? ` (${detail.timezone})` : ''}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="下次执行">
-                    {detail.nextExecuteAt ? fmt(detail.nextExecuteAt, 'YYYY-MM-DD HH:mm') : '—'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="上次执行">
-                    {detail.lastExecutedAt ? fmt(detail.lastExecutedAt, 'YYYY-MM-DD HH:mm') : '—'}
-                  </Descriptions.Item>
-                </>
-              ) : (
-                <Descriptions.Item label="执行时间">
-                  {detail.executeAt ? fmt(detail.executeAt, 'YYYY-MM-DD HH:mm') : '—'}
-                </Descriptions.Item>
-              )}
-              <Descriptions.Item label="创建时间">{fmt(detail.createdAt, 'YYYY-MM-DD HH:mm')}</Descriptions.Item>
-            </Descriptions>
-            <Typography.Text strong>
-              提示词 <Typography.Text copyable={{ text: detail.prompt, tooltips: ['复制提示词', '已复制'] }} />
-            </Typography.Text>
-            <pre
-              style={{
-                marginTop: 8,
-                padding: 12,
-                maxHeight: 400,
-                overflow: 'auto',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                background: 'rgba(0, 0, 0, 0.04)',
-                borderRadius: 6,
-                fontSize: 13,
-              }}
-            >
-              {detail.prompt}
-            </pre>
-          </>
-        )}
-      </Modal>
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Segmented<TypeFilter>
+            value={typeFilter}
+            onChange={setTypeFilter}
+            options={[
+              { value: 'all', label: `全部类型 (${forType.length})` },
+              { value: 'recurring', label: `周期 (${countType('recurring')})` },
+              { value: 'one-time', label: `一次性 (${countType('one-time')})` },
+            ]}
+          />
+          <Select
+            allowClear
+            showSearch
+            style={{ width: 180 }}
+            placeholder="全部 bot"
+            value={botFilter}
+            onChange={(v) => setBotFilter(v ?? null)}
+            options={botOptions.map((n) => ({ value: n, label: n }))}
+          />
+          <Segmented<string>
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'all', label: `全部状态 (${forStatus.length})` },
+              ...statusOptions.map((s) => ({ value: s, label: `${STATUS_LABEL[s] || s} (${countStatus(s)})` })),
+            ]}
+          />
+        </Space>
+        <Table
+          rowKey="id"
+          dataSource={visible}
+          columns={columns}
+          pagination={{ pageSize: 20 }}
+          size="small"
+          locale={{ emptyText: all.length === 0 ? '暂无定时任务' : '没有符合筛选条件的任务' }}
+        />
+        <Typography.Paragraph type="secondary">
+          任务持久化在 <Typography.Text code>~/.luckagent/scheduled-tasks.json</Typography.Text>
+          ，桥接重启后自动恢复；周期任务按 cron 表达式与时区（<Typography.Text code>SCHEDULE_TIMEZONE</Typography.Text>）计算下次触发。
+        </Typography.Paragraph>
 
-      <Modal title="新建定时任务" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={onCreate} confirmLoading={saving} okText="创建" cancelText="取消">
-        <Form form={form} layout="vertical" initialValues={{ mode: 'cron' }}>
-          <Form.Item name="botName" label="Bot" rules={[{ required: true }]}>
-            <Select options={botNames.map((n) => ({ value: n, label: n }))} showSearch placeholder="选择 bot" />
-          </Form.Item>
-          <Form.Item name="chatId" label="目标会话 chatId" rules={[{ required: true }]} extra="飞书群 oc_ 开头；可在群里让 bot 告诉你，或从日志中获取">
-            <Input placeholder="oc_xxxxxxxx" />
-          </Form.Item>
-          <Form.Item name="prompt" label="提示词" rules={[{ required: true }]}>
-            <Input.TextArea rows={3} placeholder="到点后发给 bot 执行的内容" />
-          </Form.Item>
-          <Form.Item name="label" label="标签（可选）">
-            <Input placeholder="daily-report" />
-          </Form.Item>
-          <Form.Item name="mode" label="触发方式">
-            <Radio.Group
-              options={[
-                { value: 'cron', label: '周期（cron）' },
-                { value: 'once', label: '一次性（延迟秒数）' },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item noStyle shouldUpdate={(a, b) => a.mode !== b.mode}>
-            {({ getFieldValue }) =>
-              getFieldValue('mode') === 'cron' ? (
-                <Form.Item name="cronExpr" label="cron 表达式" rules={[{ required: true }]} extra="如 0 9 * * 1-5（工作日每天 9:00）">
-                  <Input placeholder="0 9 * * 1-5" />
-                </Form.Item>
-              ) : (
-                <Form.Item name="delaySeconds" label="延迟秒数" rules={[{ required: true }]}>
-                  <InputNumber min={10} style={{ width: '100%' }} placeholder="3600 = 一小时后" />
-                </Form.Item>
-              )
-            }
-          </Form.Item>
-        </Form>
-      </Modal>
-    </Card>
+        <Modal
+          title={detail?.label ? `任务详情：${detail.label}` : '任务详情'}
+          open={!!detail}
+          onCancel={() => setDetail(null)}
+          footer={<Button onClick={() => setDetail(null)}>关闭</Button>}
+          width={720}
+        >
+          {detail && (
+            <>
+              <Descriptions size="small" column={2} bordered style={{ marginBottom: 16 }}>
+                <Descriptions.Item label="类型">{detail.type === 'recurring' ? '周期' : '一次性'}</Descriptions.Item>
+                <Descriptions.Item label="状态">{statusTag(detail.status)}</Descriptions.Item>
+                <Descriptions.Item label="Bot">{detail.botName}</Descriptions.Item>
+                <Descriptions.Item label="目标会话">
+                  <Typography.Text copyable style={{ fontSize: 12 }}>
+                    {detail.chatId}
+                  </Typography.Text>
+                </Descriptions.Item>
+                {detail.type === 'recurring' ? (
+                  <>
+                    <Descriptions.Item label="cron">
+                      <Typography.Text code>{detail.cronExpr}</Typography.Text>
+                      {detail.timezone ? ` (${detail.timezone})` : ''}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="下次执行">
+                      {detail.nextExecuteAt ? fmt(detail.nextExecuteAt, 'YYYY-MM-DD HH:mm') : '—'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="上次执行">
+                      {detail.lastExecutedAt ? fmt(detail.lastExecutedAt, 'YYYY-MM-DD HH:mm') : '—'}
+                    </Descriptions.Item>
+                  </>
+                ) : (
+                  <Descriptions.Item label="执行时间">
+                    {detail.executeAt ? fmt(detail.executeAt, 'YYYY-MM-DD HH:mm') : '—'}
+                  </Descriptions.Item>
+                )}
+                <Descriptions.Item label="创建时间">{fmt(detail.createdAt, 'YYYY-MM-DD HH:mm')}</Descriptions.Item>
+              </Descriptions>
+              <Typography.Text strong>
+                提示词 <Typography.Text copyable={{ text: detail.prompt, tooltips: ['复制提示词', '已复制'] }} />
+              </Typography.Text>
+              <pre
+                style={{
+                  marginTop: 8,
+                  padding: 12,
+                  maxHeight: 400,
+                  overflow: 'auto',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  background: 'rgba(0, 0, 0, 0.04)',
+                  borderRadius: 6,
+                  fontSize: 13,
+                }}
+              >
+                {detail.prompt}
+              </pre>
+            </>
+          )}
+        </Modal>
+
+        <Modal title="新建定时任务" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={onCreate} confirmLoading={saving} okText="创建" cancelText="取消">
+          <Form form={form} layout="vertical" initialValues={{ mode: 'cron' }}>
+            <Form.Item name="botName" label="Bot" rules={[{ required: true }]}>
+              <Select options={botNames.map((n) => ({ value: n, label: n }))} showSearch placeholder="选择 bot" />
+            </Form.Item>
+            <Form.Item name="chatId" label="目标会话 chatId" rules={[{ required: true }]} extra="飞书群 oc_ 开头；可在群里让 bot 告诉你，或从日志中获取">
+              <Input placeholder="oc_xxxxxxxx" />
+            </Form.Item>
+            <Form.Item name="prompt" label="提示词" rules={[{ required: true }]}>
+              <Input.TextArea rows={3} placeholder="到点后发给 bot 执行的内容" />
+            </Form.Item>
+            <Form.Item name="label" label="标签（可选）">
+              <Input placeholder="daily-report" />
+            </Form.Item>
+            <Form.Item name="mode" label="触发方式">
+              <Radio.Group
+                options={[
+                  { value: 'cron', label: '周期（cron）' },
+                  { value: 'once', label: '一次性（延迟秒数）' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item noStyle shouldUpdate={(a, b) => a.mode !== b.mode}>
+              {({ getFieldValue }) =>
+                getFieldValue('mode') === 'cron' ? (
+                  <Form.Item name="cronExpr" label="cron 表达式" rules={[{ required: true }]} extra="如 0 9 * * 1-5（工作日每天 9:00）">
+                    <Input placeholder="0 9 * * 1-5" />
+                  </Form.Item>
+                ) : (
+                  <Form.Item name="delaySeconds" label="延迟秒数" rules={[{ required: true }]}>
+                    <InputNumber min={10} style={{ width: '100%' }} placeholder="3600 = 一小时后" />
+                  </Form.Item>
+                )
+              }
+            </Form.Item>
+          </Form>
+        </Modal>
+      </Card>
+    </>
   );
 }

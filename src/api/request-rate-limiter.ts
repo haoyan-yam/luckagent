@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /**
  * In-memory per-IP request rate limiter for the bridge HTTP API.
  *
@@ -202,6 +203,15 @@ export class RequestRateLimiter {
     return null;
   }
 
+  /** Lockout decision for `key` without counting a request (see authLockoutKey). */
+  lockout(key: string): RateLimitDecision | null {
+    if (this.disabled) return null;
+    const entry = this.entries.get(key);
+    const t = this.now();
+    if (!entry || entry.lockedUntil <= t) return null;
+    return { limited: true, status: 429, retryAfterSec: Math.ceil((entry.lockedUntil - t) / 1000), reason: 'auth-lockout' };
+  }
+
   /**
    * Record a SUCCESSFUL auth — clears the failed-auth counter for the IP so a
    * legitimate client that mistyped a few times is never throttled once it
@@ -248,6 +258,27 @@ export function rateLimiterFromEnv(env: NodeJS.ProcessEnv = process.env): Reques
  * when LUCKAGENT_TRUST_PROXY=1 is explicitly set by an operator who knows a
  * trusted proxy sits in front.
  */
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+/**
+ * Key the failed-auth counter is kept under. For a direct loopback client it
+ * also includes a hash of the presented credential: every local caller (the
+ * admin console, each bot's CLI) shares 127.0.0.1, so one misconfigured client
+ * with a stale secret used to lock ALL of them out for the cooldown. Remote
+ * clients stay keyed by IP alone, so brute force from the network still trips
+ * the lockout.
+ */
+export function authLockoutKey(
+  remoteAddress: string | undefined,
+  forwardedFor: string | string[] | undefined,
+  authorization: string | undefined,
+): string {
+  const ip = remoteAddress || 'unknown';
+  if (!LOOPBACK_ADDRS.has(ip) || forwardedFor !== undefined) return ip;
+  const digest = createHash('sha256').update(authorization ?? '').digest('hex').slice(0, 16);
+  return `${ip}#${digest}`;
+}
+
 export function resolveClientIp(
   remoteAddress: string | undefined,
   forwardedFor: string | string[] | undefined,

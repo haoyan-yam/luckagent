@@ -130,7 +130,7 @@ export class MemoryClient {
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
-      throw new Error(`luckagent-core ${res.status}: ${body}`);
+      throw Object.assign(new Error(`luckagent-core ${res.status}: ${body}`), { status: res.status });
     }
     return res.json() as Promise<T>;
   }
@@ -173,10 +173,40 @@ export class MemoryClient {
   }
 
   /**
+   * Every document in a folder (or everywhere, without folderId), paging
+   * through luckagent-core with offset. Follows `has_more` / `next_offset`;
+   * an older core without them is paged until a short page. Capped at
+   * `maxDocs` so a runaway loop can't spin forever.
+   */
+  async listAllDocuments(folderId?: string, pageSize = 200, maxDocs = 20_000): Promise<DocumentSummary[]> {
+    const all: DocumentSummary[] = [];
+    let offset = 0;
+    for (;;) {
+      const params = new URLSearchParams();
+      if (folderId) params.set('folder_id', folderId);
+      params.set('limit', String(pageSize));
+      params.set('offset', String(offset));
+      const raw = await this.request<unknown>(`/api/memory/documents?${params}`);
+      const page = this.unwrapArray<DocumentSummary>(raw, 'documents');
+      all.push(...page);
+      const r = raw as { has_more?: unknown; next_offset?: unknown } | null;
+      const hasMore = typeof r?.has_more === 'boolean' ? r.has_more : page.length === pageSize;
+      const next = typeof r?.next_offset === 'number' ? r.next_offset : offset + page.length;
+      if (!hasMore || next <= offset || all.length >= maxDocs) break;
+      offset = next;
+    }
+    return all;
+  }
+
+  /**
    * Fetch full document content by id or absolute path. luckagent-core accepts
    * either form in the same URL slot — a leading '/' on the path triggers
    * path-mode resolution on the server side. The whole segment must be
    * URL-encoded so the leading '/' survives as %2F.
+   *
+   * Returns null only when the document does not exist (404). Any other
+   * failure — network, timeout, 5xx, auth — throws: callers such as the wiki
+   * sync's cleanup must never read "service hiccup" as "document deleted".
    */
   async getDocument(idOrPath: string): Promise<FullDocument | null> {
     try {
@@ -197,8 +227,9 @@ export class MemoryClient {
         };
       }
       return null;
-    } catch {
-      return null;
+    } catch (err) {
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
     }
   }
 

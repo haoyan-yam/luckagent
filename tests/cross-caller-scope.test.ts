@@ -174,3 +174,20 @@ describe('resolveRelayTarget — relayed inbox messages run only on their addres
       .toEqual({ botName: 'public-bot', prompt: 'hello', chatId: 'agent-inbox-public-bot', sendCards: true });
   });
 });
+
+describe('async /api/talk — a failing callback does not rewrite the result', () => {
+  it('task stays completed, breaker records success, callback error is noted', async () => {
+    const { ctx, executeApiTask, asyncTaskStore } = makeCtx(['worker', 'caller']);
+    executeApiTask
+      .mockImplementationOnce(async () => ({ success: true, responseText: 'done' }))
+      .mockImplementationOnce(async () => { throw new Error('callback chat gone'); });
+    const res = await talk(ctx, { botName: 'worker', chatId: 'c', prompt: 'p', async: true, callbackBotName: 'caller', callbackChatId: 'cc' });
+    expect(res.statusCode).toBe(202);
+    await new Promise((r) => setTimeout(r, 20));
+    const task = asyncTaskStore.get(res.body.taskId)!;
+    expect(task.status).toBe('completed');
+    expect(task.result?.success).toBe(true);
+    expect((task as any).callbackError).toMatch(/callback chat gone/);
+    expect(ctx.circuitBreaker.recordFailure).not.toHaveBeenCalled();
+  });
+});

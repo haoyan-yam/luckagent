@@ -437,3 +437,17 @@ describe('slugify', () => {
     expect(slugify('🎉🎉')).toMatch(/^untitled-[0-9a-z]+$/);
   });
 });
+
+describe('parseArgs — dash-leading values are not flags', () => {
+  it('a Markdown list body stays a positional value', () => {
+    const r = parseArgs(['create', 'Notes', '- item one\n- item two', '--path', '/shared/n']);
+    expect(r.positional).toEqual(['create', 'Notes', '- item one\n- item two']);
+    expect(r.flags).toEqual({ path: '/shared/n' });
+  });
+
+  it('flag values may start with a dash; real flags still parse', () => {
+    expect(parseArgs(['--offset', '-5', '-v']).flags).toEqual({ offset: '-5', v: true });
+    expect(parseArgs(['--tag=-x', '--json']).flags).toEqual({ tag: '-x', json: true });
+    expect(parseArgs(['--from', '-']).flags).toEqual({ from: '-' });
+  });
+});

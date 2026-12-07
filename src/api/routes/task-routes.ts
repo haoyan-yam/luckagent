@@ -162,18 +162,25 @@ export async function handleTaskRoutes(
             }
             // Cost is charged to the budget via the bridge's activity event (http-server).
 
-            // Send callback if configured
+            // Send callback if configured. Its own failure is recorded on the
+            // task but never rewrites the task's outcome (which is final above)
+            // or counts against the target bot's circuit breaker.
             if (callbackChatId && callbackBotName) {
               const callbackBot = registry.get(callbackBotName);
               if (callbackBot) {
                 const summary = result.responseText?.slice(0, 500) || 'Task completed';
-                await callbackBot.bridge.executeApiTask({
-                  prompt: `[Async task callback] Bot "${botName}" finished a task. Result: ${summary}`,
-                  chatId: callbackChatId,
-                  userId: 'system',
-                  sendCards: true,
-                  maxTurns: 1,
-                });
+                try {
+                  await callbackBot.bridge.executeApiTask({
+                    prompt: `[Async task callback] Bot "${botName}" finished a task. Result: ${summary}`,
+                    chatId: callbackChatId,
+                    userId: 'system',
+                    sendCards: true,
+                    maxTurns: 1,
+                  });
+                } catch (cbErr: any) {
+                  logger.warn({ err: cbErr, taskId: asyncTask.id, callbackBotName }, 'Async task: callback delivery failed (task result kept)');
+                  asyncTaskStore.update(asyncTask.id, { callbackError: String(cbErr?.message || cbErr) });
+                }
               }
             }
           } catch (err: any) {

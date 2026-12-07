@@ -25,6 +25,8 @@ export interface AsyncTask {
   };
   callbackChatId?: string;
   callbackBotName?: string;
+  /** Set when the task finished but its callback could not be delivered. */
+  callbackError?: string;
   /** luckagent-core credential that submitted it; unset for local-secret callers. */
   ownerCredentialId?: string;
 }
