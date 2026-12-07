@@ -143,9 +143,14 @@ export function nonessentialTrafficSettings(env?: Readonly<Record<string, string
  * - the built-in `claude-artifacts` server (whole-server rule): it ships with
  *   Claude Code under a claude.ai login, ignores ENABLE_CLAUDEAI_MCP_SERVERS,
  *   and could publish client material to the owner's claude.ai.
+ *   Denying it alone makes Claude Code fall back to the built-in `Artifact`
+ *   tool family (Artifact ~28k chars, plus deferred ArtifactComments /
+ *   ArtifactData) — observed live — so those are denied too.
  * AskUserQuestion stays: the bridge turns it into a Feishu card.
  */
-export const BOT_DENIED_TOOLS = ['Workflow', 'SendFeedback', 'ReportFindings', 'ScheduleWakeup', 'ListAgents', 'mcp__claude-artifacts'] as const;
+export const BOT_DENIED_TOOLS = [
+  'Workflow', 'SendFeedback', 'ReportFindings', 'ScheduleWakeup', 'ListAgents',
+  'mcp__claude-artifacts', 'Artifact', 'ArtifactComments', 'ArtifactData'] as const;
 
 /**
  * Settings layered onto every bot-spawned Claude Code process (SDK `settings`
