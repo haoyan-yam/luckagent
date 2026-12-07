@@ -205,15 +205,26 @@ export function startServer(options: ServerOptions): ServerHandle {
   const tokenFile = path.join(dataDir, 'admin-bootstrap-token.txt');
   const bootstrapToken = credentialsStore.bootstrapAdmin(tokenFile);
   if (bootstrapToken) {
-    logger.warn({ tokenFile }, 'ADMIN TOKEN BOOTSTRAPPED — SAVE IT NOW; this is the only time it is displayed');
-    logger.warn({ token: bootstrapToken }, 'luckagent-core admin token (one-time)');
+    // The token itself is never logged — pm2 log files outlive the 0600 token
+    // file and are far easier to leak. Read it from tokenFile instead.
+    logger.warn({ tokenFile }, 'ADMIN TOKEN BOOTSTRAPPED — read it from tokenFile and store it safely');
   }
 
   const startedAt = Date.now();
   const server = http.createServer(async (req, res) => {
     const method = req.method || 'GET';
     const rawUrl = req.url || '/';
-    const parsed = new URL(rawUrl, `http://${req.headers.host || 'localhost'}`);
+    // Fixed base: only pathname/searchParams are used, and a hostile Host
+    // header (e.g. `Host: [`) must not be able to throw here — this line runs
+    // outside the handler's try, so a throw would crash the process.
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl, 'http://localhost');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'bad_request' }));
+      return;
+    }
     const pathname = parsed.pathname;
     const query = parsed.searchParams;
 

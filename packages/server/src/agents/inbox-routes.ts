@@ -1,6 +1,7 @@
 import type * as http from 'node:http';
 import type { Credential } from '../auth/credentials.js';
 import type { AgentStore } from './agent-store.js';
+import { isAgentVisibleTo } from './agent-routes.js';
 import type { InboxStore, InboxMessage } from './inbox-store.js';
 
 export interface RouteResult {
@@ -66,7 +67,10 @@ export function enqueueInbox(
   // 404 instead of silently spooling; but in tests the registry can be
   // empty by design, so the 404 only fires when at least one bot exists.
   const known = agents.getByName(botName);
-  if (!known) return err(404, 'agent_not_found');
+  // A hidden bot the caller can't see answers exactly like a missing one, so
+  // the inbox can't be used to reach (or probe for) bots `visible` /
+  // `visibleToOwners` keep from this caller.
+  if (!known || !isAgentVisibleTo(known, cred)) return err(404, 'agent_not_found');
 
   const content = typeof body.content === 'string' ? body.content : '';
   if (!content) return err(400, 'content_required');

@@ -27,6 +27,30 @@ const MIME: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
 };
 
+/**
+ * Defense-in-depth for the admin console: scripts only from our own origin
+ * (so an injected `javascript:` link or inline script can't run and read the
+ * stored admin token), no framing (clickjacking on restart/delete buttons),
+ * and every API call stays same-origin. antd injects its CSS at runtime, hence
+ * 'unsafe-inline' for styles only.
+ */
+const ADMIN_SECURITY_HEADERS: Record<string, string> = {
+  'Content-Security-Policy': [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; '),
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+};
 function send(res: http.ServerResponse, absPath: string, immutable: boolean, method: string): boolean {
   let stat: fs.Stats;
   let real: string;
@@ -51,6 +75,7 @@ function send(res: http.ServerResponse, absPath: string, immutable: boolean, met
     'Content-Type': MIME[ext] || 'application/octet-stream',
     'Content-Length': stat.size,
     'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+    ...ADMIN_SECURITY_HEADERS,
   });
   if (method === 'HEAD') {
     res.end();

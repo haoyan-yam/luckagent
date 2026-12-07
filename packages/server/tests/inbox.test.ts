@@ -71,6 +71,38 @@ describe('/api/inbox/* — central inbox for CLI agents', () => {
       expect(res.body.error).toBe('content_required');
     });
 
+    it('returns 404 for a hidden bot the sender cannot see, and accepts allow-listed / same-owner senders', async () => {
+      const aliceTok = await issueMember(kit!, 'alice-bot', 'alice');
+      const hidden = await call(kit!.baseUrl, 'POST', '/api/agents', aliceTok, {
+        botName: 'alice-hidden', url: 'inbox:', visible: false,
+      });
+      expect(hidden.status).toBe(201);
+
+      const bobTok = await issueMember(kit!, 'bob-bot', 'bob');
+      const denied = await call(kit!.baseUrl, 'POST', '/api/inbox/alice-hidden', bobTok, {
+        chatId: 'c1', content: 'run something',
+      });
+      expect(denied.status).toBe(404);
+      expect(denied.body.error).toBe('agent_not_found');
+
+      // Same human on another machine still reaches their own hidden bot.
+      const aliceOtherTok = await issueMember(kit!, 'alice-laptop', 'alice');
+      const own = await call(kit!.baseUrl, 'POST', '/api/inbox/alice-hidden', aliceOtherTok, {
+        chatId: 'c1', content: 'hi',
+      });
+      expect(own.status).toBe(201);
+
+      // Owner allow-lists bob → bob may now send.
+      const share = await call(kit!.baseUrl, 'PATCH', '/api/agents/alice-hidden/visible-to-owners', aliceTok, {
+        owners: ['bob'],
+      });
+      expect(share.status).toBe(200);
+      const allowed = await call(kit!.baseUrl, 'POST', '/api/inbox/alice-hidden', bobTok, {
+        chatId: 'c1', content: 'hi',
+      });
+      expect(allowed.status).toBe(201);
+    });
+
     it('returns 404 when target bot is not registered', async () => {
       const senderToken = await issueMember(kit!, 'send-bot');
       const res = await call(kit!.baseUrl, 'POST', '/api/inbox/nobody', senderToken, {

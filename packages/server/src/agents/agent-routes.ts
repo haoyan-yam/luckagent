@@ -155,7 +155,25 @@ function deriveHost(url: string): string {
   }
 }
 
-export function listAgents(
+
+
+/**
+ * Whether `cred` may see (and therefore reach) the agent `a`: admins see
+ * everything; public bots are visible to all; hidden bots only to their own
+ * owner or to owners on the bot's `visibleToOwners` allowlist (which is only
+ * consulted for hidden bots, so it never narrows a public one). Shared by
+ * `GET /api/agents` and inbox enqueue so "can list" and "can send to" agree.
+ */
+export function isAgentVisibleTo(
+  a: { visible: boolean; ownerName: string; visibleToOwners: string[] },
+  cred: Credential,
+): boolean {
+  if (cred.role === 'admin') return true;
+  if (a.visible) return true;
+  if (!cred.ownerName) return false;
+  if (a.ownerName === cred.ownerName) return true;
+  return a.visibleToOwners.includes(cred.ownerName);
+}export function listAgents(
   store: AgentStore,
   query: URLSearchParams,
   cred: Credential,
@@ -169,17 +187,8 @@ export function listAgents(
   // is a member. The legacy `visible = 1` SQL pre-filter at the store level
   // would have hidden the caller's own bots from their other-machine cred.
   const all = store.list({ includeHidden: true });
-  const visibleToCaller = (a: { visible: boolean; ownerName: string; visibleToOwners: string[] }): boolean => {
-    if (includeHidden) return true; // admin-only, already gated above
-    if (cred.role === 'admin') return true;
-    if (a.visible) return true;
-    if (!cred.ownerName) return false;
-    if (a.ownerName === cred.ownerName) return true;
-    // Per-user allowlist — owner-side opt-in. Only consulted when the bot
-    // is hidden (`visible=false`) so it never *narrows* a public bot.
-    return a.visibleToOwners.includes(cred.ownerName);
-  };
-  const agents = all.filter(visibleToCaller);
+  // includeHidden is admin-only (gated above), so it never widens a member's view.
+  const agents = all.filter((a) => includeHidden || isAgentVisibleTo(a, cred));
   return {
     status: 200,
     body: {

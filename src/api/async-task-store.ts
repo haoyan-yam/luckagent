@@ -25,6 +25,8 @@ export interface AsyncTask {
   };
   callbackChatId?: string;
   callbackBotName?: string;
+  /** luckagent-core credential that submitted it; unset for local-secret callers. */
+  ownerCredentialId?: string;
 }
 
 export class AsyncTaskStore {
@@ -49,9 +51,11 @@ export class AsyncTaskStore {
     prompt: string;
     callbackChatId?: string;
     callbackBotName?: string;
+    ownerCredentialId?: string;
   }): AsyncTask {
     const task: AsyncTask = {
-      id: crypto.randomUUID().slice(0, 8),
+      // Full UUID: the id is the only handle to the task's result.
+      id: crypto.randomUUID(),
       botName: opts.botName,
       chatId: opts.chatId,
       prompt: opts.prompt,
@@ -59,6 +63,7 @@ export class AsyncTaskStore {
       createdAt: Date.now(),
       callbackChatId: opts.callbackChatId,
       callbackBotName: opts.callbackBotName,
+      ...(opts.ownerCredentialId ? { ownerCredentialId: opts.ownerCredentialId } : {}),
     };
     this.tasks.set(task.id, task);
     return task;

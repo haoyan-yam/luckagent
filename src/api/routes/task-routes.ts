@@ -1,6 +1,7 @@
 import type * as http from 'node:http';
 import { jsonResponse, parseJsonBody } from './helpers.js';
 import type { RouteContext } from './types.js';
+import { getCrossCaller, isBotReachableBy } from '../cross-caller.js';
 
 export async function handleTaskRoutes(
   ctx: RouteContext,
@@ -10,6 +11,9 @@ export async function handleTaskRoutes(
   url: string,
 ): Promise<boolean> {
   const { registry, scheduler, logger, peerManager, asyncTaskStore, circuitBreaker, budgetManager } = ctx;
+  // Set only when the caller authenticated with a luckagent-core Bearer rather
+  // than the local secret; such callers are scoped below.
+  const crossCaller = getCrossCaller(req);
 
   // GET /api/talk/:taskId — async task status
   if (method === 'GET' && url.startsWith('/api/talk/')) {
@@ -19,7 +23,8 @@ export async function handleTaskRoutes(
       return true;
     }
     const task = asyncTaskStore.get(taskId);
-    if (!task) {
+    // A core-verified caller may only read tasks it submitted itself.
+    if (!task || (crossCaller && task.ownerCredentialId !== crossCaller.credentialId)) {
       jsonResponse(res, 404, { error: 'Task not found' });
       return true;
     }
@@ -62,6 +67,26 @@ export async function handleTaskRoutes(
       botName = parts.slice(1).join('/');
     } else {
       botName = rawBotName;
+    }
+
+    if (crossCaller) {
+      // A core-verified caller may only drive bots on THIS bridge that core
+      // lists for it (public, its owner's, or allow-listed) — never a hidden
+      // bot, and never a peer hop that would re-sign the call with this
+      // bridge's own credentials.
+      if (targetPeerName || !registry.get(botName)) {
+        jsonResponse(res, 404, { error: `Bot not found: ${rawBotName}` });
+        return true;
+      }
+      if (!(await isBotReachableBy(crossCaller, botName, logger))) {
+        logger.warn({ botName, callerCredentialId: crossCaller.credentialId, callerOwner: crossCaller.ownerName }, 'cross-bridge talk to a bot the caller cannot see — rejected');
+        jsonResponse(res, 404, { error: `Bot not found: ${rawBotName}` });
+        return true;
+      }
+      if (callbackBotName && (!registry.get(callbackBotName) || !(await isBotReachableBy(crossCaller, callbackBotName, logger)))) {
+        jsonResponse(res, 404, { error: `Callback bot not found: ${callbackBotName}` });
+        return true;
+      }
     }
 
     // If targeting a specific peer, skip local lookup
@@ -109,6 +134,7 @@ export async function handleTaskRoutes(
       if (asyncMode) {
         const asyncTask = asyncTaskStore.create({
           botName, chatId, prompt, callbackChatId, callbackBotName,
+          ownerCredentialId: crossCaller?.credentialId,
         });
 
         (async () => {

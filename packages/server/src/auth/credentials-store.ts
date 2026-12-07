@@ -157,12 +157,15 @@ export class CredentialsStore {
 
   /**
    * Bootstrap the very first admin on an empty DB. Writes the one-time token
-   * to `tokenFilePath` (chmod 600) and returns it for stdout logging.
+   * to `tokenFilePath` (chmod 600) and returns it. The file is the ONLY place
+   * the token is delivered — it is never logged. If the file can't be written
+   * the credential is revoked and null is returned, so the next startup
+   * bootstraps again instead of leaving an admin nobody holds the token for.
    * No-op + returns null if an admin already exists.
    */
   bootstrapAdmin(tokenFilePath: string): string | null {
     if (this.hasAdmin()) return null;
-    const { token } = this.issue({
+    const { token, credential } = this.issue({
       botName: 'luckagent-core-admin',
       ownerName: 'bootstrap',
       role: 'admin',
@@ -174,7 +177,9 @@ export class CredentialsStore {
     try {
       fs.writeFileSync(tokenFilePath, token + '\n', { mode: 0o600 });
     } catch (err) {
-      this.logger.warn({ err, tokenFilePath }, 'failed to write admin bootstrap token file');
+      this.revoke(credential.id);
+      this.logger.error({ err, tokenFilePath }, 'failed to write admin bootstrap token file — bootstrap admin revoked; fix the data dir and restart');
+      return null;
     }
     return token;
   }

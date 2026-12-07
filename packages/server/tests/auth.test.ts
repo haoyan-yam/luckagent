@@ -78,6 +78,16 @@ describe('CredentialsStore', () => {
     expect(kit.credentials.hasAdmin()).toBe(true);
   });
 
+  it('bootstrapAdmin revokes the admin when the token file cannot be written', () => {
+    kit = makeKit('auth-bootstrap-unwritable');
+    // Parent directory does not exist → writeFileSync throws.
+    const token = kit.credentials.bootstrapAdmin(`${kit.dir}/missing-dir/admin-bootstrap-token.txt`);
+    expect(token).toBeNull();
+    // No live admin left behind that nobody holds the token for; the next
+    // startup can bootstrap again.
+    expect(kit.credentials.hasAdmin()).toBe(false);
+  });
+
   it('touchLastUsed batches deferred writes', () => {
     kit = makeKit('auth-touch');
     const { credential } = kit.credentials.issue({ botName: 'c', ownerName: 'c', role: 'member' });

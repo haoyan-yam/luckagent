@@ -12,6 +12,7 @@ import type { PeerManager } from './peer-manager.js';
 
 import { AsyncTaskStore } from './async-task-store.js';
 import { timingSafeStrEqual } from '../utils/timing-safe.js';
+import { setCrossCaller, verifyBearerViaLuckagentCore } from './cross-caller.js';
 import { rateLimiterFromEnv, resolveClientIp } from './request-rate-limiter.js';
 import { IntentRouter } from './intent-router.js';
 import { CircuitBreaker } from './circuit-breaker.js';
@@ -60,8 +61,6 @@ const startTime = Date.now();
 // Expose start time for metrics route
 (globalThis as any).__luckagent_start_time = startTime;
 
-const WHOAMI_VERIFY_TIMEOUT_MS = 5_000;
-
 /**
  * Routes that accept the dual-auth gate: local secret OR a Bearer that
  * luckagent-core `/api/whoami` validates. Covers the cross-bridge RPC entry
@@ -77,42 +76,6 @@ export function isCrossVerifyRoute(method: string, url: string): boolean {
   if (method === 'GET' && (url === '/api/skills' || url.startsWith('/api/skills?'))) return true;
   if (method === 'GET' && (url === '/api/peers' || url.startsWith('/api/peers?'))) return true;
   return false;
-}
-
-function luckagentCoreBaseUrl(): string | undefined {
-  const candidates = [process.env.LUCKAGENT_CORE_AGENT_BUS_URL, process.env.LUCKAGENT_CORE_URL];
-  for (const raw of candidates) {
-    const trimmed = raw?.trim();
-    if (trimmed) return trimmed.replace(/\/+$/, '');
-  }
-  return undefined;
-}
-
-/**
- * Verify a Bearer header against luckagent-core `GET /api/whoami`. Returns true
- * only on HTTP 200. Fails closed on any error (network, non-200, timeout).
- */
-async function verifyBearerViaLuckagentCore(
-  authHeader: string,
-  logger: Logger,
-): Promise<boolean> {
-  const base = luckagentCoreBaseUrl();
-  if (!base) {
-    logger.warn(
-      'cross-bridge talk attempted but LUCKAGENT_CORE_AGENT_BUS_URL/LUCKAGENT_CORE_URL is unset — cannot verify',
-    );
-    return false;
-  }
-  try {
-    const resp = await fetch(`${base}/api/whoami`, {
-      headers: { Authorization: authHeader },
-      signal: AbortSignal.timeout(WHOAMI_VERIFY_TIMEOUT_MS),
-    });
-    return resp.ok;
-  } catch (err: any) {
-    logger.warn({ err: err?.message }, 'whoami verification failed');
-    return false;
-  }
 }
 
 export function startApiServer(options: ApiServerOptions): http.Server {
@@ -175,17 +138,12 @@ export function startApiServer(options: ApiServerOptions): http.Server {
 
   if (peerManager) {
     peerManager.setRelayHandler(async (message) => {
-      const parsedContent = parseRelayContent(message.content);
-      const botName = typeof parsedContent?.botName === 'string' && parsedContent.botName
-        ? parsedContent.botName
-        : message.targetBot;
-      const prompt = typeof parsedContent?.prompt === 'string' && parsedContent.prompt
-        ? parsedContent.prompt
-        : (typeof parsedContent?.content === 'string' && parsedContent.content ? parsedContent.content : message.content);
-      const chatId = typeof parsedContent?.chatId === 'string' && parsedContent.chatId
-        ? parsedContent.chatId
-        : (message.chatId || `agent-inbox-${botName}`);
-      const sendCards = typeof parsedContent?.sendCards === 'boolean' ? parsedContent.sendCards : true;
+      const target = resolveRelayTarget(message);
+      if (!target) {
+        logger.warn({ messageId: message.id, targetBot: message.targetBot, fromBot: message.fromBot, fromOwner: message.fromOwner }, 'relay inbox message names a different bot than its target — dropped');
+        return;
+      }
+      const { botName, prompt, chatId, sendCards } = target;
       const bot = registry.get(botName);
       if (!bot) {
         logger.warn({ messageId: message.id, botName, targetBot: message.targetBot }, 'relay inbox target bot not found locally');
@@ -246,8 +204,9 @@ export function startApiServer(options: ApiServerOptions): http.Server {
     // /api/talk and /api/tasks routes accept dual auth: the local secret
     // (luckagent CLI shortcut, local cross-bot dispatch) OR any Bearer that
     // luckagent-core `GET /api/whoami` validates (cross-bridge peer calls,
-    // `luckagent talk` from any user with a luckagent-core token). Every other
-    // API stays single-secret.
+    // `luckagent talk` from any user with a luckagent-core token). A core
+    // Bearer only proves *who* is calling — the talk route then limits it to
+    // bots core lists for that caller. Every other API stays single-secret.
     // GET /api/health is exempt: it returns only minimal liveness info (see
     // handler below) so probes/load-balancers can hit it without a secret.
     // /admin/* static assets (NOT /admin/api/*) are exempt: they are just the
@@ -277,11 +236,14 @@ export function startApiServer(options: ApiServerOptions): http.Server {
           rejectUnauthorized();
           return;
         }
-        const verified = await verifyBearerViaLuckagentCore(auth!, logger);
-        if (!verified) {
+        const caller = await verifyBearerViaLuckagentCore(auth!, logger);
+        if (!caller) {
           rejectUnauthorized();
           return;
         }
+        // Not the local secret: routes must scope what this caller may reach
+        // (see task-routes — only bots core shows it, only its own tasks).
+        setCrossCaller(req, caller);
       }
       // Successful auth — clear any accumulated failed-auth counter so a
       // legitimate client is never throttled by the backoff guard.
@@ -381,6 +343,30 @@ export function startApiServer(options: ApiServerOptions): http.Server {
   });
 
   return server;
+}
+
+/**
+ * Work out which local bot a relayed inbox message runs on, and with what.
+ * Always the bot the message was ADDRESSED to (`targetBot`): luckagent-core
+ * checks the sender may see that bot at enqueue time, so a `botName` inside
+ * the sender-controlled content must not redirect it to a different —
+ * possibly hidden — local bot. Such a message is dropped (null).
+ */
+export function resolveRelayTarget(message: { targetBot: string; chatId?: string | null; content: string }):
+  { botName: string; prompt: string; chatId: string; sendCards: boolean } | null {
+  const parsedContent = parseRelayContent(message.content);
+  const botName = message.targetBot;
+  if (typeof parsedContent?.botName === 'string' && parsedContent.botName && parsedContent.botName !== botName) {
+    return null;
+  }
+  const prompt = typeof parsedContent?.prompt === 'string' && parsedContent.prompt
+    ? parsedContent.prompt
+    : (typeof parsedContent?.content === 'string' && parsedContent.content ? parsedContent.content : message.content);
+  const chatId = typeof parsedContent?.chatId === 'string' && parsedContent.chatId
+    ? parsedContent.chatId
+    : (message.chatId || `agent-inbox-${botName}`);
+  const sendCards = typeof parsedContent?.sendCards === 'boolean' ? parsedContent.sendCards : true;
+  return { botName, prompt, chatId, sendCards };
 }
 
 function parseRelayContent(content: string): Record<string, any> | undefined {
