@@ -293,3 +293,42 @@ function attachRegistryListeners(registry: any, chatId: string, executor: FakeEx
     if (sid) cur.resumeSessionId = sid;
   });
 }
+
+describe('ExecutorRegistry respawn counter reset (RESPAWN_COUNTER_RESET_MS)', () => {
+  // A crash after ≥5 min of healthy running is a new incident, not a crash
+  // loop: the slot gets the full respawn budget back instead of being dropped.
+  function wired(respawnAttempts: number, healthyForMs: number) {
+    mockInstances.length = 0;
+    const registry = new ExecutorRegistry({ logger: mockLogger, maxRespawnAttempts: 3 }) as any;
+    const opts = { cwd: '/tmp' };
+    const entry: any = {
+      executor: undefined, chatId: 'chat-reset', model: undefined, acquireOpts: opts,
+      crashed: false, resumeSessionId: undefined, respawnAttempts,
+      nextRespawnAt: 0, healthySince: Date.now() - healthyForMs,
+    };
+    const exec = registry.buildExecutor('chat-reset', entry, opts, undefined, undefined);
+    entry.executor = exec;
+    registry.executors.set('chat-reset', entry);
+    const removed: string[] = [];
+    registry.on('executor-removed', (c: string) => removed.push(c));
+    const crash = () => { exec.emit('crashed', new Error('boom')); exec.state = 'closed'; exec.emit('closed'); };
+    return { registry, entry, removed, crash };
+  }
+
+  it('budget spent but healthy for 6 min: counter resets and the slot is parked for respawn', () => {
+    const { registry, entry, removed, crash } = wired(3, 6 * 60 * 1000);
+    crash();
+    expect(entry.respawnAttempts).toBe(0);
+    expect(entry.crashed).toBe(true);
+    expect(registry.executors.has('chat-reset')).toBe(true);
+    expect(removed).toEqual([]);
+  });
+
+  it('budget spent and crashed again within 1 min: still a crash loop, slot removed', () => {
+    const { registry, entry, removed, crash } = wired(3, 60 * 1000);
+    crash();
+    expect(entry.respawnAttempts).toBe(3);
+    expect(registry.executors.has('chat-reset')).toBe(false);
+    expect(removed).toEqual(['chat-reset']);
+  });
+});

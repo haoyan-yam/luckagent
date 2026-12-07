@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { isKeepPlanning } from '../src/engines/claude/persistent-executor.js';
 import { driveInteractiveTool, isExitPlanMenu } from '../src/engines/claude/pty/interactive-driver.js';
 import type {

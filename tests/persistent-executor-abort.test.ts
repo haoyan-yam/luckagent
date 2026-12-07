@@ -47,8 +47,7 @@ function makeExecWithStuckBackend(): {
     abortDrainTimeoutMs: 200, // keep the safety-net test fast
   });
 
-  let resolveBlock!: () => void;
-  const blockForever = new Promise<void>((r) => { resolveBlock = r; });
+  const blockForever = new Promise<void>(() => {}); // never settles
   let interrupts = 0;
 
   // rawStream: emit one assistant message for the turn, then block (no result).

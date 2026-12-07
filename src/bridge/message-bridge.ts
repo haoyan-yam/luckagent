@@ -2310,7 +2310,6 @@ export class MessageBridge {
     const { session, engineName } = this.prepareSessionForExecution(chatId);
     const cwd = session.workingDirectory;
     const abortController = new AbortController();
-    const activeEngine = session.engine ?? resolveEngineName(this.config);
     const enginePromptText = text;
 
     // [design-note T] 空闲 ≥3h 且已压缩过的会话：本回合开新会话并注入交接（编排见

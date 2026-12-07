@@ -1,5 +1,4 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import * as zlib from 'node:zlib';
 import { makeKit, type TestKit } from './helpers.js';
 import {
   canPublishSkill, canOverwriteSkill, visibilityFilter, filterSkillsForCred, isVisibleToCred,

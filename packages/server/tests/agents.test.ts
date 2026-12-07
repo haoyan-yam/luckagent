@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { call, rawRequest, startTestServer, type ServerKit } from './helpers.js';
+import { call, startTestServer, type ServerKit } from './helpers.js';
 
 let kit: ServerKit | undefined;
 

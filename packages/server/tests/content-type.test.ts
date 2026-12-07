@@ -1,7 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import pino from 'pino';
 import Database from 'better-sqlite3';
 import { makeKit, makeTmpDir, openDb, silentLogger, startTestServer, call, type TestKit, type ServerKit } from './helpers.js';
 import { MemoryStore } from '../src/memory/memory-store.js';

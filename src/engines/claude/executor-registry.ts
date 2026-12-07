@@ -287,6 +287,11 @@ export class ExecutorRegistry extends EventEmitter {
       const sid = executor.getSessionId();
       if (sid) cur.resumeSessionId = sid;
       const maxRespawn = this.opts.maxRespawnAttempts ?? DEFAULT_MAX_RESPAWN_ATTEMPTS;
+      // Healthy long enough since the last (re)start: this crash is a fresh
+      // incident, not part of a crash loop — give it the full respawn budget.
+      if (cur.crashedFlagSeen && cur.respawnAttempts > 0 && Date.now() - cur.healthySince >= RESPAWN_COUNTER_RESET_MS) {
+        cur.respawnAttempts = 0;
+      }
       const crashExhausted =
         cur.executor.getState() === 'closed' &&
         // 'crashed' was emitted before this terminal close
