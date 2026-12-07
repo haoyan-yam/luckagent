@@ -126,7 +126,14 @@ export function protectFromScripts(prot: Protection, workDir: string, botName: s
       continue;
     }
     if (Math.max(st.mtimeMs, st.ctimeMs) < cutoff || st.size > SCRIPT_MAX_BYTES) continue;
-    const text = fs.readFileSync(script, 'utf-8');
+    let text: string;
+    try {
+      text = fs.readFileSync(script, 'utf-8');
+    } catch {
+      // Unreadable (e.g. another user's 0600 file): it can't be the bot's
+      // active script anyway. One such file must not fail every run.
+      continue;
+    }
     const why = `${botName} 脚本 ${path.relative(workDir, script)} 使用`;
     for (const m of text.matchAll(STRING_LIT)) {
       const lit = m[2].trim();

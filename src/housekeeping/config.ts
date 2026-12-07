@@ -242,6 +242,16 @@ export function validateConfig(
   if (archiveRoot && !/^(\/|~\/)/.test(archiveRoot)) {
     return { ok: false, error: '归档目录必须是绝对路径' };
   }
+  if (archiveRoot) {
+    // Files are archived to <archiveRoot>/<path relative to ~>. With the home
+    // dir itself as the root that destination IS the source file: it would
+    // "match" its own copy and the original would be deleted.
+    const home = os.homedir();
+    const ar = path.resolve(expandUserPath(archiveRoot));
+    if (ar === home || home.startsWith(ar + path.sep) || ar === path.parse(ar).root) {
+      return { ok: false, error: '归档目录不能是家目录本身或它的上级目录，请选一个单独的文件夹（比如外置硬盘上的目录）' };
+    }
+  }
   if (!Array.isArray(o.rules)) return { ok: false, error: 'rules 必须是数组' };
   const ids = new Set<string>();
   const rules: HousekeepingRule[] = [];

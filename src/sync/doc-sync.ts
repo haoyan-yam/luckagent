@@ -162,53 +162,66 @@ export class DocSync {
 
   // --- Wiki space management ---
 
+  /**
+   * Resolve the wiki space every MetaMemory doc is synced into.
+   *
+   * Once a space has been chosen it is never silently swapped: a failed check
+   * can be a transient error (network, 429, 5xx) just as well as a deleted
+   * space, and re-pointing on a blip would copy the whole memory base into
+   * another space whose members could all read it. So a failed check aborts
+   * this sync and keeps the stored id; moving to a different space only
+   * happens when WIKI_SPACE_ID names one explicitly. A fresh install looks up
+   * the space by its exact name or creates it — never "the first space the
+   * bot happens to be in".
+   */
   private async ensureWikiSpace(): Promise<string | undefined> {
-    // Check stored space ID first
-    let spaceId = this.store.getWikiSpaceId();
-    if (spaceId) {
-      // Verify it still exists
-      try {
-        await this.client.wiki.v2.space.get({ path: { space_id: spaceId } });
-        return spaceId;
-      } catch {
-        this.logger.warn({ spaceId }, 'Stored wiki space not found, will search for one');
-        this.store.setConfig('wiki_space_id', '');
-      }
-    }
+    const configured = this.config.wikiSpaceId;
+    const stored = this.store.getWikiSpaceId();
 
-    // Use pre-configured space ID from config/env
-    if (this.config.wikiSpaceId) {
-      spaceId = this.config.wikiSpaceId;
+    if (stored) {
       try {
-        await this.client.wiki.v2.space.get({ path: { space_id: spaceId } });
-        this.store.setWikiSpaceId(spaceId);
-        this.logger.info({ spaceId }, 'Using configured wiki space');
-        return spaceId;
+        await this.client.wiki.v2.space.get({ path: { space_id: stored } });
+        return stored;
       } catch (err: any) {
-        this.logger.error({ spaceId, err: err.msg || err.message }, 'Configured WIKI_SPACE_ID is invalid or bot is not a member');
+        if (!configured || configured === stored) {
+          this.logger.error(
+            { spaceId: stored, err: err?.msg || err?.message, code: err?.code },
+            'Could not verify the stored wiki space — skipping this sync (kept the stored space; if it was deleted, set WIKI_SPACE_ID to the new space)',
+          );
+          return undefined;
+        }
+        this.logger.warn({ spaceId: stored, configured, err: err?.msg || err?.message }, 'Stored wiki space failed verification; trying WIKI_SPACE_ID');
       }
     }
 
-    // Try to find existing space by name (bot must be a member)
+    // Explicitly configured space (also the way to move to a new space).
+    if (configured) {
+      try {
+        await this.client.wiki.v2.space.get({ path: { space_id: configured } });
+        this.store.setWikiSpaceId(configured);
+        this.logger.info({ spaceId: configured }, 'Using configured wiki space');
+        return configured;
+      } catch (err: any) {
+        this.logger.error({ spaceId: configured, err: err?.msg || err?.message, code: err?.code }, 'Configured WIKI_SPACE_ID is invalid or bot is not a member — skipping this sync');
+        return undefined;
+      }
+    }
+
+    // First run without WIKI_SPACE_ID: a space with exactly our name (bot must be a member).
     try {
       const resp = await this.client.wiki.v2.space.list({ params: { page_size: 50 } });
       const spaces = (resp.data as any)?.items || [];
       const existing = spaces.find((s: any) => s.name === this.wikiSpaceName);
       if (existing) {
-        spaceId = existing.space_id;
-        this.store.setWikiSpaceId(spaceId!);
+        const spaceId = existing.space_id as string;
+        this.store.setWikiSpaceId(spaceId);
         this.logger.info({ spaceId }, 'Found existing wiki space');
         return spaceId;
       }
-      // If spaces exist but none match, use the first one
-      if (spaces.length > 0) {
-        spaceId = spaces[0].space_id;
-        this.store.setWikiSpaceId(spaceId!);
-        this.logger.info({ spaceId, name: spaces[0].name }, 'Using first available wiki space');
-        return spaceId;
-      }
     } catch (err: any) {
-      this.logger.warn({ err: err.msg || err.message }, 'Failed to list wiki spaces');
+      // Can't tell whether our space exists — don't create a duplicate on a blip.
+      this.logger.warn({ err: err?.msg || err?.message }, 'Failed to list wiki spaces — skipping this sync');
+      return undefined;
     }
 
     // Try to create new space (requires user_access_token; may fail for bot apps)
@@ -219,7 +232,7 @@ export class DocSync {
           description: 'Auto-synced knowledge base from MetaMemory',
         },
       });
-      spaceId = (resp.data as any)?.space?.space_id;
+      const spaceId = (resp.data as any)?.space?.space_id as string | undefined;
       if (spaceId) {
         this.store.setWikiSpaceId(spaceId);
         this.logger.info({ spaceId }, 'Created new wiki space');

@@ -512,7 +512,36 @@ export class HousekeepingService {
     return id;
   }
 
+  /**
+   * Runs {@link executeRun}, guaranteeing the run lock is released. The setup
+   * steps before executeRun's own try/finally (reading config, scanning what
+   * memories protect, …) can throw — e.g. an unreadable memory dir — and
+   * before this wrapper that left `current` set forever: every later manual,
+   * scheduled and pressure run was refused as "already running", silently.
+   */
   private async execute(ruleIds?: string[]): Promise<RunRecord> {
+    const run = this.current!;
+    try {
+      return await this.executeRun(ruleIds);
+    } catch (e) {
+      if (this.current === run) {
+        run.status = 'failed';
+        run.error = `准备阶段出错，本次没有处理任何文件：${(e as Error).message}`;
+        run.phase = undefined;
+        run.finishedAt = Date.now();
+        try {
+          this.persist(run);
+        } catch {
+          /* best effort */
+        }
+        this.current = null;
+      }
+      this.logger?.error({ runId: run.id, err: (e as Error).message }, 'housekeeping: run failed');
+      throw e;
+    }
+  }
+
+  private async executeRun(ruleIds?: string[]): Promise<RunRecord> {
     const run = this.current!;
     const cfg = readConfig();
     const ruleIdsGiven = !!ruleIds?.length;

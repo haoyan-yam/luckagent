@@ -224,12 +224,49 @@ describe('DocSync', () => {
     setup();
     // Override list to return empty
     mockClient.wiki.v2.space.list.mockResolvedValueOnce({ data: { items: [] } });
-    // Override get to fail (stored space invalid)
-    mockClient.wiki.v2.space.get.mockRejectedValueOnce(new Error('not found'));
 
     const spaceId = await (docSync as any).ensureWikiSpace();
     expect(spaceId).toBe('space_new');
     expect(mockClient.wiki.v2.space.create).toHaveBeenCalled();
+  });
+
+  it('never falls back to some other space the bot is in', async () => {
+    setup();
+    mockClient.wiki.v2.space.list.mockResolvedValueOnce({ data: { items: [{ space_id: 'space_other', name: 'Team handbook' }] } });
+    mockClient.wiki.v2.space.create.mockRejectedValueOnce(new Error('no user token'));
+    const spaceId = await (docSync as any).ensureWikiSpace();
+    expect(spaceId).toBeUndefined();
+    expect((docSync as any).store.getWikiSpaceId()).toBeFalsy();
+  });
+
+  it('a transient error verifying the stored space aborts the sync and keeps the stored space', async () => {
+    setup([makeSampleDoc()]);
+    (docSync as any).store.setWikiSpaceId('space_123');
+    mockClient.wiki.v2.space.get.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+    mockClient.wiki.v2.space.list.mockResolvedValue({ data: { items: [{ space_id: 'space_other', name: 'Team handbook' }] } });
+
+    const result = await docSync.syncAll();
+    expect(result.created).toBe(0);
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(mockClient.wiki.v2.spaceNode.create).not.toHaveBeenCalled();
+    expect(mockClient.wiki.v2.space.list).not.toHaveBeenCalled();
+    expect((docSync as any).store.getWikiSpaceId()).toBe('space_123');
+
+    // Next sync, the space answers again → back to normal in the same space.
+    const again = await docSync.syncAll();
+    expect(again.created).toBe(1);
+  });
+
+  it('WIKI_SPACE_ID moves sync to a new space when the stored one is gone', async () => {
+    setup();
+    (docSync as any).config.wikiSpaceId = 'space_moved';
+    (docSync as any).store.setWikiSpaceId('space_123');
+    mockClient.wiki.v2.space.get.mockImplementation(async ({ path: p }: any) => {
+      if (p.space_id === 'space_123') throw new Error('space not found');
+      return { data: { space: { space_id: p.space_id } } };
+    });
+    expect(await (docSync as any).ensureWikiSpace()).toBe('space_moved');
+    expect((docSync as any).store.getWikiSpaceId()).toBe('space_moved');
   });
 
   it('syncDocument syncs a single doc by ID', async () => {

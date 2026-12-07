@@ -88,9 +88,16 @@ export async function archiveFile(c: Candidate, archiveRoot: string): Promise<Ac
   try {
     await fs.promises.mkdir(path.dirname(dest), { recursive: true });
     const srcSha = await sha1File(c.abs);
+    const srcSt = await fs.promises.stat(c.abs);
     let reused = false;
     try {
       const st = await fs.promises.stat(dest);
+      // The destination resolving to the source itself (archive root = ~, or a
+      // symlink back into it) would look like an identical existing copy, and
+      // the "copy" would then be deleted along with the only original.
+      if (st.dev === srcSt.dev && st.ino === srcSt.ino) {
+        return { status: 'error', note: '归档目标就是源文件本身（归档目录配置有误），已跳过，没有删除任何文件' };
+      }
       if (st.size === c.size && (await sha1File(dest)) === srcSha) reused = true;
       else dest = stampedName(dest);
     } catch {

@@ -1,12 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { globToRegExp } from '../src/housekeeping/glob.js';
 import { readZipEntries } from '../src/housekeeping/zip-index.js';
 import { defaultConfig, validateConfig, type HousekeepingConfig } from '../src/housekeeping/config.js';
-import { archiveTargetStatus, trashBatchDir, trashRoot } from '../src/housekeeping/actions.js';
+import { archiveFile, archiveTargetStatus, trashBatchDir, trashRoot } from '../src/housekeeping/actions.js';
 import { HousekeepingService, localArchiveIndexPath, seriesKey } from '../src/housekeeping/service.js';
 import { SeenLedger, ledgerKey, ledgerPath } from '../src/housekeeping/ledger.js';
 import { emptyProtection, extractPathRefs, protectFromScripts } from '../src/housekeeping/protect.js';
@@ -131,6 +131,14 @@ describe('validateConfig', () => {
     }
     const pkl = defaultConfig().rules.find((r) => r.id === 'work-pkl')!.include.map(globToRegExp);
     expect(pkl.some((r) => r.test('sep/work/x/a.npy'))).toBe(true);
+  });
+
+  it('rejects the home dir (or anything above it) as the archive root', () => {
+    const base = defaultConfig();
+    for (const archiveRoot of ['~', '~/', homedir(), dirname(homedir()), '/']) {
+      expect(validateConfig({ ...base, archiveRoot }).ok, archiveRoot).toBe(false);
+    }
+    expect(validateConfig({ ...base, archiveRoot: '~/归档' }).ok).toBe(true);
   });
 
   it('validates alert recipients: people by open_id, chats by chat_id; old chatId still read', () => {
@@ -373,6 +381,51 @@ describe('HousekeepingService run', () => {
     const run = await svc.run({ trigger: 'manual', dryRun: false });
     expect(run.status).toBe('failed');
     expect(existsSync(join(home, 'projects/sep/work/old.pkl'))).toBe(true);
+  });
+
+  it('an error while preparing a run marks it failed and releases the lock (later runs still start)', async () => {
+    seed();
+    // The bot's memory dir exists but can't be listed → buildProtection throws before the main loop.
+    const memDir = join(claudeProjectsDir(join(home, 'projects/sep')), 'memory');
+    mkdirSync(memDir, { recursive: true });
+    chmodSync(memDir, 0o000);
+    try {
+      const svc = new HousekeepingService(undefined, undefined, clock);
+      svc.saveConfig(cfg(join(home, 'archive')));
+      await expect(svc.run({ trigger: 'manual', dryRun: false })).rejects.toThrow();
+      expect(svc.listRuns()[0]).toMatchObject({ status: 'failed' });
+      expect(existsSync(join(home, 'projects/sep/work/old.pkl'))).toBe(true); // nothing touched
+
+      chmodSync(memDir, 0o755);
+      const next = await svc.run({ trigger: 'manual', dryRun: true }); // not "已有任务在执行"
+      expect(next.status).toBe('done');
+    } finally {
+      chmodSync(memDir, 0o755);
+    }
+  });
+
+  it('never deletes the original when the archive destination is the file itself', async () => {
+    const file = join(home, 'projects/sep/work/only-copy.pkl');
+    put(file, 'PRECIOUS', 10);
+    const st = statSync(file);
+    const res = await archiveFile({ abs: file, rel: 'sep/work/only-copy.pkl', size: st.size, mtimeMs: st.mtimeMs, touchedMs: st.mtimeMs } as any, home);
+    expect(res.status).toBe('error');
+    expect(readFileSync(file, 'utf-8')).toBe('PRECIOUS');
+  });
+
+  it('an unreadable script in work/ does not fail the run', async () => {
+    seed();
+    const script = join(home, 'projects/sep/work/locked.py');
+    put(script, 'open("inputs/x/a.txt")');
+    chmodSync(script, 0o000);
+    try {
+      const svc = new HousekeepingService(undefined, undefined, clock);
+      svc.saveConfig(cfg(join(home, 'archive')));
+      const run = await svc.run({ trigger: 'manual', dryRun: true });
+      expect(run.status).toBe('done');
+    } finally {
+      chmodSync(script, 0o644);
+    }
   });
 
   it('judges age by max(mtime, ctime): unzipped / cp -p material that just arrived is not "old"', async () => {

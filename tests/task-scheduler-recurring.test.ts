@@ -353,6 +353,40 @@ describe('TaskScheduler - Recurring Tasks', () => {
     scheduler.destroy();
   });
 
+  it('an unreadable task file is backed up before anything can overwrite it', () => {
+    for (const f of fs.readdirSync(PERSIST_DIR)) if (f.includes('.corrupt-')) fs.unlinkSync(path.join(PERSIST_DIR, f));
+    const broken = '{"tasks": [], "recurringTasks": [ {"id": "r1", "cronExpr": "0 9 * * *"'; // hand-edit gone wrong
+    fs.writeFileSync(PERSIST_FILE, broken);
+    const logger = createMockLogger();
+    const scheduler = new TaskScheduler(createMockRegistry(), logger);
+    expect(scheduler.listRecurringTasks()).toHaveLength(0);
+    // A later save rewrites the main file — the original survives in the backup.
+    scheduler.scheduleTask({ botName: 'b', chatId: 'c', prompt: 'p', delaySeconds: 60 });
+    const backups = fs.readdirSync(PERSIST_DIR).filter((f) => f.startsWith('scheduled-tasks.json.corrupt-'));
+    expect(backups).toHaveLength(1);
+    expect(fs.readFileSync(path.join(PERSIST_DIR, backups[0]), 'utf-8')).toBe(broken);
+    expect(logger.error).toHaveBeenCalled();
+    scheduler.destroy();
+    for (const f of backups) fs.unlinkSync(path.join(PERSIST_DIR, f));
+  });
+
+  it('one recurring task that fails to reschedule does not drop it or the ones after it', () => {
+    const registry = createMockRegistry();
+    const scheduler1 = new TaskScheduler(registry, createMockLogger());
+    const bad = scheduler1.scheduleRecurring({ botName: 'b', chatId: 'c', prompt: 'bad', cronExpr: '0 8 * * *' });
+    const good = scheduler1.scheduleRecurring({ botName: 'b', chatId: 'c', prompt: 'good', cronExpr: '0 9 * * *' });
+    scheduler1.destroy();
+
+    mockNextCron.mockImplementationOnce(() => { throw new Error('Invalid timezone'); });
+    const scheduler2 = new TaskScheduler(registry, createMockLogger());
+    expect(scheduler2.listRecurringTasks().map((r) => r.id).sort()).toEqual([bad.id, good.id].sort());
+    // …and a save keeps both in the file.
+    scheduler2.scheduleTask({ botName: 'b', chatId: 'c', prompt: 'p', delaySeconds: 60 });
+    const persisted = JSON.parse(fs.readFileSync(PERSIST_FILE, 'utf-8'));
+    expect(persisted.recurringTasks.map((r: { id: string }) => r.id).sort()).toEqual([bad.id, good.id].sort());
+    scheduler2.destroy();
+  });
+
   it('does not restore cancelled recurring tasks', () => {
     const logger = createMockLogger();
     const registry = createMockRegistry();

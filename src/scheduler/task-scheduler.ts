@@ -621,12 +621,31 @@ export class TaskScheduler {
     }
   }
 
-  private loadFromDisk(): void {
+  /**
+   * Keep a copy of a task file we could not read. Whatever we restore (maybe
+   * nothing) is written back over PERSIST_FILE at the next save, so without
+   * this copy one bad hand-edit would silently wipe every scheduled task.
+   */
+  private backupUnreadableTaskFile(err: unknown): void {
+    const backup = `${PERSIST_FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
     try {
-      if (!fs.existsSync(PERSIST_FILE)) return;
+      fs.copyFileSync(PERSIST_FILE, backup);
+      this.logger.error({ err, backup }, 'Scheduled tasks file is unreadable — kept a copy; tasks in it are NOT running until restored from the copy');
+    } catch (copyErr) {
+      this.logger.error({ err, copyErr }, 'Scheduled tasks file is unreadable and could not be backed up');
+    }
+  }
 
-      const raw = fs.readFileSync(PERSIST_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
+  private loadFromDisk(): void {
+    if (!fs.existsSync(PERSIST_FILE)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(PERSIST_FILE, 'utf-8'));
+    } catch (err) {
+      this.backupUnreadableTaskFile(err);
+      return;
+    }
+    try {
       const now = Date.now();
 
       // Backward compatibility: old format is a plain array of ScheduledTask
@@ -645,6 +664,10 @@ export class TaskScheduler {
 
       // Restore one-time tasks
       for (const task of taskList) {
+        if (!task || typeof task !== 'object' || typeof task.id !== 'string') {
+          this.logger.warn({ task }, 'Skipping malformed scheduled task entry');
+          continue;
+        }
         // Recurring children are never resumed as standalone tasks — the next
         // cron occurrence covers them (no catch-up). A child that was mid-run
         // is reported like any interrupted task.
@@ -679,8 +702,14 @@ export class TaskScheduler {
 
       // Restore recurring tasks
       for (const recurring of recurringList) {
+        if (!recurring || typeof recurring !== 'object' || typeof recurring.id !== 'string') {
+          this.logger.warn({ recurring }, 'Skipping malformed recurring task entry');
+          continue;
+        }
         if (recurring.status === 'cancelled') continue;
 
+        // Kept in the map (and so in the file) even if scheduling it fails
+        // below — one bad cron/timezone must not drop it or the ones after it.
         this.recurringTasks.set(recurring.id, recurring);
 
         if (recurring.status === 'active') {
@@ -688,9 +717,13 @@ export class TaskScheduler {
           // reported if it was mid-run) — the slot is free.
           recurring.currentChildId = undefined;
 
-          // Recompute next occurrence from now (no catch-up for missed occurrences)
-          recurring.nextExecuteAt = nextCronOccurrence(recurring.cronExpr, recurring.timezone);
-          this.setRecurringTimer(recurring);
+          try {
+            // Recompute next occurrence from now (no catch-up for missed occurrences)
+            recurring.nextExecuteAt = nextCronOccurrence(recurring.cronExpr, recurring.timezone);
+            this.setRecurringTimer(recurring);
+          } catch (err) {
+            this.logger.error({ err, recurringId: recurring.id, cronExpr: recurring.cronExpr, timezone: recurring.timezone }, 'Could not schedule recurring task after restart — kept, but it will not fire until fixed');
+          }
         }
       }
 
@@ -723,7 +756,8 @@ export class TaskScheduler {
         );
       }
     } catch (err) {
-      this.logger.error({ err }, 'Failed to load scheduled tasks from disk');
+      // Restored only partly — keep the original before the next save rewrites it.
+      this.backupUnreadableTaskFile(err);
     }
   }
 }
