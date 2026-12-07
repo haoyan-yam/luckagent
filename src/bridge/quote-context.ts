@@ -23,6 +23,7 @@ import type { DownloadOutcome, IMessageSender } from './message-sender.interface
 import type { OutboundLedger } from './outbound-ledger.js';
 import type { Logger } from '../utils/logger.js';
 import { extractTextFromPost, extractImagesFromPost, extractFilesFromPost } from '../feishu/event-handler.js';
+import { attachmentSavePath } from '../utils/attachment-path.js';
 
 export interface QuoteContextDeps {
   botName: string;
@@ -233,8 +234,8 @@ async function fetchThirdPartyMedia(
   deps: QuoteContextDeps, parentId: string, mediaKind: 'image' | 'file', key: string, fileName?: string,
 ): Promise<QuoteAttachment> {
   const savePath = mediaKind === 'image'
-    ? path.join(deps.downloadsDir, `${key}.png`)
-    : path.join(deps.downloadsDir, `${key}_${fileName ?? 'quoted.bin'}`);
+    ? attachmentSavePath(deps.downloadsDir, 'image', key)
+    : attachmentSavePath(deps.downloadsDir, 'file', key, fileName, 'quoted.bin');
   if (reusableLocalFile(savePath)) {
     deps.logger.info({ parentId, savePath }, `Quoted third-party ${mediaKind} reused from local downloads`);
     return { mediaKind, localPath: savePath, fileName };
@@ -280,8 +281,8 @@ export async function resolveQuotedMessage(
       }
       if (rec.mediaKey) {
         const savePath = mediaKind === 'image'
-          ? path.join(deps.downloadsDir, `${rec.mediaKey}.png`)
-          : path.join(deps.downloadsDir, `${rec.mediaKey}_${rec.fileName ?? 'quoted.bin'}`);
+          ? attachmentSavePath(deps.downloadsDir, 'image', rec.mediaKey)
+          : attachmentSavePath(deps.downloadsDir, 'file', rec.mediaKey, rec.fileName, 'quoted.bin');
         // 上次引用已回捞过的副本直接复用，不再重下
         if (reusableLocalFile(savePath)) {
           return { kind: 'bot-media', mediaKind, localPath: savePath, fileName: rec.fileName, otherBot };

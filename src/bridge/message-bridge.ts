@@ -51,6 +51,7 @@ import { isContextOverflowError, isStaleSessionError } from './error-classifiers
 import { sendFinalCardWithRetry, sendPlanContent } from './final-delivery.js';
 import { isDefaultMediaText, mergeBatchMessages, mergeBatchWithText, mergeSameSenderMessages, type PendingBatch } from './media-batch.js';
 import { sendCompletionNotice } from './notification-policy.js';
+import { attachmentSavePath } from '../utils/attachment-path.js';
 import { SlashPickerController } from './slash-picker-controller.js';
 import { extractSpontaneousSnippet, formatSpontaneousCardBody } from './spontaneous-activity.js';
 import type { AgentTeamStore } from '../agent-teams/team-store.js';
@@ -2334,7 +2335,7 @@ export class MessageBridge {
     let imagePath: string | undefined;
     let filePath: string | undefined;
     if (imageKey) {
-      imagePath = path.join(downloadsDir, `${imageKey}.png`);
+      imagePath = attachmentSavePath(downloadsDir, 'image', imageKey);
       const res = await this.sender.downloadImage(msgId, imageKey, imagePath);
       if (res === true) {
         prompt = `${enginePromptText}\n\n[Image saved at: ${imagePath}]\nPlease use the Read tool to read and analyze this image file.`;
@@ -2346,7 +2347,7 @@ export class MessageBridge {
 
     // Handle file download if present
     if (fileKey && fileName) {
-      filePath = path.join(downloadsDir, `${fileKey}_${fileName}`);
+      filePath = attachmentSavePath(downloadsDir, 'file', fileKey, fileName);
       const res = await this.sender.downloadFile(msgId, fileKey, filePath);
       if (res === true) {
         prompt = `${enginePromptText}\n\n[File saved at: ${filePath}]\nPlease use the Read tool (for text/code files, images, PDFs) or Bash tool (for other formats) to read and analyze this file.`;
@@ -2362,7 +2363,7 @@ export class MessageBridge {
     if (msg.extraMedia && msg.extraMedia.length > 0) {
       for (const media of msg.extraMedia) {
         if (media.imageKey) {
-          const p = path.join(downloadsDir, `${media.imageKey}.png`);
+          const p = attachmentSavePath(downloadsDir, 'image', media.imageKey);
           const res = await this.sender.downloadImage(media.messageId, media.imageKey, p);
           if (res === true) {
             extraPaths.push(p);
@@ -2373,7 +2374,7 @@ export class MessageBridge {
           }
         }
         if (media.fileKey && media.fileName) {
-          const p = path.join(downloadsDir, `${media.fileKey}_${media.fileName}`);
+          const p = attachmentSavePath(downloadsDir, 'file', media.fileKey, media.fileName);
           const res = await this.sender.downloadFile(media.messageId, media.fileKey, p);
           if (res === true) {
             extraPaths.push(p);
