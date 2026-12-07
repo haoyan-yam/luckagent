@@ -1078,7 +1078,21 @@ export class HousekeepingService {
       const res = await restoreFile(e);
       out.push({ path: e.path, ok: res.ok, note: res.note });
       if (res.ok) {
-        this.ledger().markFresh(e.path, e.size, e.mtimeMs, this.now());
+        // Key the ledger by what the next scan will actually stat. Setting the
+        // mtime back goes through a float (Date → seconds → ns on Linux), so
+        // the restored file can read back as e.g. …890.999 ms instead of …891:
+        // with the recorded value the key would miss and the file just
+        // restored would look old again and be archived on the next run.
+        let size = e.size;
+        let mtimeMs = e.mtimeMs;
+        try {
+          const st = fs.statSync(e.path);
+          size = st.size;
+          mtimeMs = st.mtimeMs;
+        } catch {
+          /* keep the recorded values */
+        }
+        this.ledger().markFresh(e.path, size, mtimeMs, this.now());
         e.status = 'restored';
         e.note = `${res.note ?? '已恢复'}（${new Date().toLocaleString('zh-CN', { hour12: false })}）`;
       }
