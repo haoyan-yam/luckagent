@@ -2,6 +2,16 @@
 
 版本号 = 根 `package.json`（管理台总览页显示的就是它）。升级：`luckagent update`（git 安装）或重跑一行安装命令（tarball 安装）。git tag 与本文件同步打点。
 
+## v0.7.42 — 2026-12-07
+
+修掉记忆出站闸门对 lark-cli 的误拦：bot 进了记忆目录后调飞书会被当成外发记忆硬拦，还会被告知「记忆不能导出」。另外同步了共用规范模板。
+
+- **lark-cli 误拦修正**：工作目录在记忆目录时，lark-cli 的参数只有像文件引用（带 `/` 或通配、常见文件扩展名、`@文件`、跟在 `--file` 等之后）才按工作目录还原成路径；链接和 JSON 参数不算。之前 `im chat.members get`、`drive permission.members auth` 这类「资源.方法」名带点像扩展名，被当成记忆文件硬拦（12/01 Samsclubbot 两次）。顺带补上 `--file notes`（无扩展名）在记忆目录里会放行的漏洞
+- **从记忆取值改为提示拆分**：只用 `grep -o` 从记忆里取一个 token / open_id 塞进 lark-cli，仍然拦下，但规则名改为 `lark-lookup`，提示「先单独读出值，再写进命令」，不再让 bot 对用户说「记忆不能导出」（12/01 Oralbot 一次）。记忆正文进 lark-cli（`$(cat …)`、不带 `-o` 的 grep、管道等）仍是硬拦 `lark-arg`
+- **共用规范模板**：`src/workspace/PROJECTS-CLAUDE.md` 新增「本地记忆维护纪律」（索引只路由、订正必回销、定期归并、Why / How、定时沉淀先有消费方、密码不进记忆）；生图条目补上 `gen.py` 入口、`--image` / `--aspect` / `--transparent` / `--verbatim` 等参数说明；引擎列表补上 minimax。根目录 `CLAUDE.md` 的引擎列表同步
+- **验证**：用改前、改后的闸门重放全机 53130 条历史 Bash 命令，判定只变了日志里的 3 次误拦，其余一条不变。新增闸门测试 5 项；根目录 1263 项测试和 workspace 包 285 项测试全部通过
+- **升级注意**：执行 `luckagent update` 后生效（闸门在 bridge 进程里，需重启）。已部署的 `~/projects/CLAUDE.md` 不会随 update 覆盖，模板里的新内容需要手动合并
+
 ## v0.7.41 — 2026-12-07
 
 清理归档不再用系统废纸篓，改成自己的回收站，并按天数自动彻底删除：移走的文件不会一直占着空间，也不用给 node 开「完全磁盘访问权限」。

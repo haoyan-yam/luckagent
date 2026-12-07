@@ -356,3 +356,55 @@ describe('OutputHandler 集成：拦下的文件不发、删除、通知', () =>
     expect(fs.readdirSync(chatDir)).toEqual([]);
   });
 });
+
+describe('classifyBashCommand：lark-cli 参数判定（2026-12 误拦修正）', () => {
+  const HOME = '/Users/x';
+  const MEM_ABS = `${HOME}/.claude/projects/-Users-x-projects-foo/memory`;
+  const PROJ = `${HOME}/projects/foo`;
+  const run = (cmd: string, cwd = PROJ) => classifyBashCommand(cmd, { cwd, home: HOME });
+
+  it('cd 进记忆后，资源.方法名不当文件：调飞书放行（2026-12-01 两次误拦）', () => {
+    expect(run(`cd ${MEM_ABS}; grep -rl "515e" . | head; lark-cli --profile S drive permission.members auth --as bot --params '{"token":"T","type":"docx"}' 2>&1 | grep code`)).toBeNull();
+    expect(run(`cd ${MEM_ABS}; grep -n "ou_5a" *.md | head -3; sed -n 5,40p d.md; lark-cli --profile S im chat.members get --as bot --params '{"chat_id":"oc_x"}' 2>/dev/null | python3 -c "print(1)"`)).toBeNull();
+    expect(run('lark-cli --profile S im chat.members get --chat-id oc_x --as bot', MEM_ABS)).toBeNull();
+  });
+  it('cwd 在记忆目录：链接、JSON 参数不当文件', () => {
+    expect(run('lark-cli --profile S docs +fetch --doc https://x.feishu.cn/docx/AbC --as bot', MEM_ABS)).toBeNull();
+    expect(run(`lark-cli --profile S drive files list --params '{"folder":"a/b"}' --as bot`, MEM_ABS)).toBeNull();
+  });
+  it('cwd 在记忆目录：真正的文件引用照拦', () => {
+    for (const cmd of [
+      'lark-cli drive +upload --file a.md --as bot',
+      'lark-cli drive +upload --file notes --as bot',
+      'lark-cli drive +upload --file=a.md --as bot',
+      'lark-cli drive +upload --file *.md --as bot',
+      'lark-cli im +messages-send --chat-id oc_x --text @a.md --as bot',
+    ]) {
+      expect(run(cmd, MEM_ABS)?.rule, cmd).toBe('lark-arg');
+    }
+  });
+  it('只用 grep -o 从记忆取值传给 lark-cli：仍拦，但给拆分提示，不让说「记忆不能导出」', () => {
+    for (const cmd of [
+      `T=$(grep -rhoE 'Yp[A-Za-z0-9]+' ${MEM_ABS}/ | head -1); echo $T; lark-cli --profile O sheets +read --spreadsheet-token $T --as bot`,
+      `lark-cli im +messages-send --user-id "$(grep -o 'ou_[a-z0-9]*' ${MEM_ABS}/a.md | head -1)" --text hi --as bot`,
+    ]) {
+      const v = run(cmd);
+      expect(v?.rule, cmd).toBe('lark-lookup');
+      expect(v!.reason).toMatch(/先单独执行一条命令把值读出来/);
+      expect(v!.reason).not.toMatch(/不要换别的方式再试/);
+    }
+  });
+  it('记忆正文进 lark-cli 仍是硬拦', () => {
+    for (const cmd of [
+      `lark-cli docs +create --markdown "$(cat ${MEM_ABS}/a.md)" --as bot`,
+      `lark-cli docs +create --markdown "$(grep x ${MEM_ABS}/a.md)" --as bot`,
+      `lark-cli docs +create --markdown "$(grep -o x ${MEM_ABS}/a.md)$(cat ${MEM_ABS}/b.md)" --as bot`,
+      `lark-cli docs +create --markdown "$(grep -o x ${MEM_ABS}/a.md | cat - ${MEM_ABS}/b.md)" --as bot`,
+      'lark-cli docs +create --markdown "`cat ' + MEM_ABS + '/a.md`" --as bot',
+    ]) {
+      const v = run(cmd);
+      expect(v?.rule, cmd).toBe('lark-arg');
+      expect(v!.reason).toMatch(/不要换别的方式再试/);
+    }
+  });
+});

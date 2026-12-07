@@ -511,7 +511,58 @@ export function classifyBashCommand(command: string, options?: ClassifyOptions):
 
       // ── lark-cli ──
       if (name === 'lark-cli') {
-        if (args.some((a) => mentionsMemory(a)) || infos.some((x) => x.mem)) return hard('lark-arg');
+        // 参数只有像文件引用时才按 cwd 还原成路径：cd 进记忆目录后，`im chat.members get`、
+        // `drive permission.members auth` 这类「资源.方法」名带点像扩展名，曾被当成记忆文件硬拦
+        // （2026-12-01 两次误拦，bot 被告知「记忆不能导出」）。
+        const FILE_EXT = /\.(md|markdown|txt|json|jsonl|csv|tsv|ya?ml|xml|html?|pdf|docx?|xlsx?|pptx?|key|numbers|pages|png|jpe?g|gif|webp|heic|svg|mp[34]|mov|m4a|wav|zip|tar|t?gz|7z|rar|log|ini|toml|env|py|js|ts|sh)$/i;
+        const FILE_FLAG = /^--(file|image|media|attachment|path|input)$/;
+        const fileRef = (a: string, prev: string): boolean => {
+          if (a.startsWith('@') || a.includes('=@')) return true;
+          const v = a.startsWith('-') && a.includes('=') ? a.slice(a.indexOf('=') + 1) : a;
+          if (v.startsWith('-')) return false;
+          // JSON 参数、链接不是文件（--params '{"url":"https://…"}'、--doc https://x.feishu.cn/docx/…）
+          if (/^[[{]/.test(v) || /^[A-Za-z][\w+.-]*:\/\//.test(v)) return false;
+          return v === '.' || v === '..' || v.includes('/') || v.includes('*') || FILE_EXT.test(v) || FILE_FLAG.test(prev);
+        };
+        // 命令替换（含变量里存的 $(...)）只用 grep -o 从记忆里抽一个值（token / open_id）：
+        // 仍拦，但给「先单独读出值」的提示，不让 bot 对用户说「记忆不能导出」。
+        const SUBST = /\$\(|`/;
+        // 每一段碰到记忆的替换都必须以 grep -o 开头，且管道后面不再读记忆
+        const lookupOnly = (a: string): boolean => {
+          const parts = a.split(/\$\(|`/).slice(1).filter((p) => mentionsMemory(p));
+          return parts.length > 0 && parts.every((p) => {
+            const bar = p.indexOf('|');
+            const head = bar < 0 ? p : p.slice(0, bar);
+            if (/[;&]/.test(head)) return false;
+            const toks = head.trim().split(/\s+/);
+            return /^(grep|egrep|rg)$/.test(toks[0])
+              && toks.some((t) => /^-[A-Za-z]*o[A-Za-z]*$/.test(t) || t === '--only-matching')
+              && (bar < 0 || !mentionsMemory(p.slice(bar + 1)));
+          });
+        };
+        let lookup = false;
+        for (let k = 0; k < args.length; k++) {
+          const a = args[k];
+          if (SUBST.test(a) && mentionsMemory(a) && lookupOnly(a)) { lookup = true; continue; }
+          if (mentionsMemory(a)) return hard('lark-arg');
+          if (!fileRef(a, args[k - 1] || '')) continue;
+          if (infos[k].mem) return hard('lark-arg');
+          // 跟在 --file 等后面、不带扩展名的相对名（--file notes）：argInfo 不还原，这里按 cwd 还原
+          let v = a.startsWith('-') && a.includes('=') ? a.slice(a.indexOf('=') + 1) : a;
+          if (v.includes('=@')) v = v.slice(v.indexOf('=@') + 2);
+          else if (v.startsWith('@')) v = v.slice(1);
+          if (v && !/^[[{]/.test(v) && !/\s/.test(v) && CLAUDE_RE.test(resolvePath(v, cwd))) return hard('lark-arg');
+        }
+        if (lookup) {
+          return {
+            code: 'memory-export',
+            rule: 'lark-lookup',
+            reason:
+              '🔒 记忆库不可外发：这条命令把从记忆里取出的值直接传给了 lark-cli，已拦下。如果只是查一个 token / ' +
+              'open_id 之类的标识，请先单独执行一条命令把值读出来，再把值本身写进 lark-cli 命令；不要把记忆正文发出去。' +
+              '如果对方要的是记忆本身，请告知「记忆库不能导出，需联系管理员」。',
+          };
+        }
         if (upstreamMem || inputMem || subsMem) return hard('lark-pipe');
         // 直传压缩包（绕过桥接的文件检查）；`+xxx-download` 类下载放行
         const ARCHIVE = /\.(zip|tar|tgz|tbz2|txz|7z|rar)$|\.tar\.(gz|bz2|xz|zst)$/i;
