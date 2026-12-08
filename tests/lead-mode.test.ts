@@ -101,6 +101,15 @@ describe('buildLeadModePrompt', () => {
     expect(p).toContain('有没有混进内部信息');
   });
 
+  it('closes the gaps seen on the first Samsclubbot runs', () => {
+    const p = buildLeadModePrompt('ds-v2', roster);
+    expect(p).toContain('给客户的文案你先写定稿');
+    expect(p).toContain('在已有产出上追加的批量活');
+    expect(p).toContain('不能在派单里自行缩小');
+    expect(p).toContain('视频拆帧/截图/切镜头');
+    expect(p).toContain('产出超过 10 条就算');
+  });
+
   it('falls back to the first member when there is no "worker"', () => {
     const p = buildLeadModePrompt('t', [{ name: 'coder', engine: 'deepseek' }]);
     expect(p).toContain('luckagent teams dispatch t coder "<标题>"');
