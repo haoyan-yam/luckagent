@@ -72,9 +72,15 @@ function start(extra: Record<string, unknown> = {}) {
     } as any,
   });
   const results: any[] = [];
-  void (async () => { for await (const m of q) if ((m as any).type === 'result') results.push(m); })();
+  const types: string[] = [];
+  void (async () => {
+    for await (const m of q as AsyncIterable<any>) {
+      types.push(m.type);
+      if (m.type === 'result') results.push(m);
+    }
+  })();
   const send = (text: string) => prompt.enqueue({ type: 'user', message: { role: 'user', content: text } });
-  return { q, results, send, fireStop: () => stop() };
+  return { q, results, types, send, fireStop: () => stop() };
 }
 
 describe('slash commands without a Stop hook', () => {
@@ -206,6 +212,74 @@ describe('stop hits the turn it was pressed for', () => {
     t.fireStop();
     await vi.waitFor(() => expect(t.results).toHaveLength(2), { timeout: 2000 });
     expect(t.results[1].is_error).toBe(false);
+    await t.q.dispose?.();
+  });
+});
+
+describe('a stop waits for the half-finished reply', () => {
+  const user = (content: unknown) => ({ type: 'user', uuid: 'u', message: { role: 'user', content } });
+  const partial = { type: 'assistant', uuid: 'a', message: { role: 'assistant', content: [{ type: 'text', text: '文章开头' }] } };
+  const MARK = [{ type: 'text', text: '[Request interrupted by user]' }];
+
+  it('the late text comes before the result, and the result right after claude noted the interrupt', async () => {
+    const t = start();
+    t.send('写一篇文章');
+    await wait(30);
+    const begun = Date.now();
+    const stopping = t.q.interrupt();
+    await wait(400);
+    expect(t.results).toEqual([]);
+    ctl.records.enqueue(partial);
+    await wait(60);
+    expect(t.results).toEqual([]); // the reply alone is not the end
+    ctl.records.enqueue(user(MARK));
+    await stopping;
+    expect(Date.now() - begun).toBeLessThan(1000); // not the full cap
+    await wait(10);
+    expect(t.types).toEqual(['assistant', 'user', 'result']);
+    expect(t.results[0].is_error).toBe(true);
+    await t.q.dispose?.();
+  });
+
+  it('no record (stopped before the model started): the turn still ends, after the cap', async () => {
+    const t = start();
+    t.send('写一篇文章');
+    await wait(30);
+    const begun = Date.now();
+    await t.q.interrupt();
+    await wait(10);
+    expect(t.results).toHaveLength(1);
+    expect(Date.now() - begun).toBeLessThan(2200);
+    await t.q.dispose?.();
+  });
+
+  it('a record of an earlier stop, or one from a subagent, does not count', async () => {
+    const t = start();
+    t.send('第一条');
+    await wait(30);
+    ctl.records.enqueue(user(MARK));
+    await wait(30);
+    const stopping = t.q.interrupt();
+    ctl.records.enqueue({ ...user(MARK), isSidechain: true });
+    await wait(300);
+    expect(t.results).toEqual([]);
+    ctl.records.enqueue(user([{ type: 'text', text: '[Request interrupted by user for tool use]' }]));
+    await stopping;
+    await wait(10);
+    expect(t.results).toHaveLength(1);
+    await t.q.dispose?.();
+  });
+
+  it('nothing to wait for when the prompt was not typed yet', async () => {
+    const t = start();
+    ctl.beforeType = () => new Promise<void>(() => {});
+    t.send('别执行');
+    await wait(30);
+    const begun = Date.now();
+    await t.q.interrupt();
+    expect(Date.now() - begun).toBeLessThan(200);
+    await wait(10);
+    expect(t.results).toHaveLength(1);
     await t.q.dispose?.();
   });
 });

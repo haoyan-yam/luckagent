@@ -18,6 +18,14 @@ export const PROMPT_DELIVERY_TIMEOUT_MS = 30_000;
 /** User-role text claude writes by itself — never a prompt we typed. */
 const SYNTHETIC_USER_TEXT = /^\s*(?:<command-name>|<command-message>|<local-command-|<task-notification|\[Request interrupted)/;
 
+/** The record claude writes last when a running turn is interrupted. */
+export function isInterruptRecord(rec: RawJsonlRecord): boolean {
+  if (rec.type !== 'user' || rec.isSidechain) return false;
+  const content = (rec.message as Record<string, unknown> | undefined)?.content;
+  const texts = Array.isArray(content) ? content.map((b: { text?: unknown } | null) => b?.text) : [content];
+  return texts.some((t) => typeof t === 'string' && t.startsWith('[Request interrupted by user'));
+}
+
 /**
  * The prompt text carried by a transcript record, or null when the record is
  * not a submitted prompt (tool results, slash-command echoes, compaction

@@ -47,6 +47,7 @@ import { adaptJsonlRecord, synthesizeResult } from './message-adapter.js';
 import { createHookBridge } from './hook-bridge.js';
 import {
   PROMPT_DELIVERY_TIMEOUT_MS,
+  isInterruptRecord,
   movesTranscript,
   promptArrivedIntact,
   screenForLog,
@@ -60,6 +61,8 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** How often the ExitPlanMode screen watcher polls the snapshot. */
 const EXITPLAN_WATCH_POLL_MS = 250;
+/** How long a stop waits for claude to write down the interrupted reply. */
+const INTERRUPT_RECORD_WAIT_MS = 1_500;
 /** Tail bytes of the jsonl we read to recover the latest ExitPlanMode tool_use. */
 const EXITPLAN_JSONL_TAIL = 1024 * 1024;
 
@@ -197,6 +200,8 @@ export const ptyQuery = (args: {
   let turnSeq = 0;
   // The turn interrupt() last stopped: its prompt must not be typed any more.
   let stoppedTurn = 0;
+  // "[Request interrupted by user]" records seen so far, see interrupt().
+  let interruptRecords = 0;
   // Prompts accepted from the caller, waiting to be typed.
   const pending = new AsyncQueue<{ text: string; turn: number }>();
   // Stop hooks carry no turn id, and claude also runs turns of its own (a
@@ -318,6 +323,7 @@ export const ptyQuery = (args: {
         } else {
           out.enqueue(adapted);
         }
+        if (isInterruptRecord(rec)) interruptRecords++;
       }
     } catch (err) {
       logger.warn({ err }, 'ptyQuery: scanner loop ended with error');
@@ -750,8 +756,24 @@ export const ptyQuery = (args: {
     // turn we stop rather than one that starts behind our back.
     await new Promise<void>((r) => setImmediate(r));
     const turn = turnInFlight ? turnSeq : null;
-    if (turn !== null) stoppedTurn = turn;
+    if (turn !== null) {
+      stoppedTurn = turn;
+      undelivered = null; // stopped, not lost: no delivery error for it
+    }
+    const recordsBefore = interruptRecords;
     if (session) await session.interrupt();
+    // claude writes the half-finished reply only after the interrupt, followed
+    // by "[Request interrupted by user]". Wait for that before ending the turn:
+    // once it is over, the late text would show up in the next reply or as a
+    // card of its own. Capped, because an interrupt that hit before the model
+    // started leaves no such record.
+    const deadline = Date.now() + INTERRUPT_RECORD_WAIT_MS;
+    while (
+      promptTyped && !transcriptMoved && interruptRecords === recordsBefore &&
+      turnInFlight && turnSeq === turn && !disposed && Date.now() < deadline
+    ) {
+      await sleep(30);
+    }
     // ESC + Ctrl-C cancels the in-flight model turn but, unlike a clean turn
     // end, fires NO Stop hook — and unlike a crash, the process stays alive, so
     // handleSessionExit never runs either. That means NO terminal `result` would
