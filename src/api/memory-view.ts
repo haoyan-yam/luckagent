@@ -146,6 +146,22 @@ function readHead(file: string, bytes = 4096): string {
   }
 }
 
+/** Whether a memory's frontmatter marks it as an index hub (`index_hub: true`, top level or under `metadata:`). Exported for tests. */
+export function isIndexHub(text: string): boolean {
+  const m = text.match(FRONTMATTER_RE);
+  return !!m && /^\s*index_hub:\s*(["']?)true\1\s*$/m.test(m[1]);
+}
+
+/** Memory file names a markdown body points at: `[T](f.md)` links, `[[name]]` and bare `f.md`. */
+function memoryRefs(body: string): Set<string> {
+  const refs = new Set<string>();
+  for (const m of body.matchAll(LINK_RE)) refs.add(m[2].replace(/^\.\//, ''));
+  for (const ref of parseIndexWikiRefs(body)) refs.add(ref);
+  for (const m of body.replace(LINK_RE, '').replace(WIKI_RE, '').matchAll(BARE_MD_RE)) refs.add(m[1].replace(/^\.\//, ''));
+  refs.delete('MEMORY.md');
+  return refs;
+}
+
 /** Full read-only view of one memory directory. Exported for tests. */
 export function readBotMemory(memDir: string | null): BotMemoryView {
   if (!memDir || !fs.existsSync(memDir)) {
@@ -198,6 +214,19 @@ export function readBotMemory(memDir: string | null): BotMemoryView {
       if (indexed.has(entry.file)) continue;
       indexed.add(entry.file);
       files.push({ ...entry, lineChars, indexed: true, nested: false, ...view(entry.file, onDisk.get(entry.file)) });
+    }
+  }
+  // A hub memory (frontmatter `index_hub: true`) linked from the index lists
+  // further memories so the index needn't — bots move long file-name lists
+  // there to stay under the load limit. Count what it lists as nested under it.
+  for (const file of indexed) {
+    if (!onDisk.has(file)) continue;
+    let text: string;
+    try { text = fs.readFileSync(path.join(memDir, file), 'utf-8'); } catch { continue; }
+    if (!isIndexHub(text)) continue;
+    const parent = files.find((f) => f.file === file)?.title ?? file;
+    for (const ref of memoryRefs(stripFrontmatter(text))) {
+      if (ref !== file && onDisk.has(ref) && !nestedUnder.has(ref)) nestedUnder.set(ref, parent);
     }
   }
   for (const [file, st] of onDisk) {

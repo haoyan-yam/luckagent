@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { parseIndexLine, parseMemoryFrontmatter, readBotMemory, searchMemories, stripFrontmatter } from '../src/api/memory-view.js';
+import { isIndexHub, parseIndexLine, parseMemoryFrontmatter, readBotMemory, searchMemories, stripFrontmatter } from '../src/api/memory-view.js';
 
 let dirs: string[] = [];
 const tmp = () => {
@@ -136,6 +136,37 @@ describe('readBotMemory', () => {
       ['v8.md', true, true],
       ['v9.md', true, true],
     ]);
+  });
+
+  it('counts files listed in an index_hub memory linked from the index as nested under it', () => {
+    const dir = tmp();
+    writeFileSync(join(dir, 'MEMORY.md'), '- [历史清单](catalog.md) — 旧分析按类列名\n- [普通](plain.md) — 另一篇\n');
+    writeFileSync(
+      join(dir, 'catalog.md'),
+      '---\nname: catalog\nmetadata:\n  type: reference\n  index_hub: true\n---\n\n- 会话：[[ba-a]] [[ba-b]]\n- 另见 meet.md、[纪要](notes.md)、[[ghost]]\n',
+    );
+    // a non-hub memory's cross-references do not index anything
+    writeFileSync(join(dir, 'plain.md'), '---\nname: plain\n---\n\n见 [[via-plain]]\n');
+    for (const f of ['ba-a.md', 'ba-b.md', 'meet.md', 'notes.md', 'via-plain.md']) writeFileSync(join(dir, f), 'x');
+
+    const v = readBotMemory(dir);
+    expect(v.files.map((f) => [f.file, f.indexed, f.nested]).sort()).toEqual([
+      ['ba-a.md', true, true],
+      ['ba-b.md', true, true],
+      ['catalog.md', true, false],
+      ['meet.md', true, true],
+      ['notes.md', true, true],
+      ['plain.md', true, false],
+      ['via-plain.md', false, false],
+    ]);
+    expect(v.files.find((f) => f.file === 'ba-a.md')?.hook).toBe('挂在「历史清单」下');
+  });
+
+  it('recognises index_hub only inside the frontmatter', () => {
+    expect(isIndexHub('---\nname: a\nindex_hub: true\n---\nbody')).toBe(true);
+    expect(isIndexHub("---\nmetadata:\n  index_hub: 'true'\n---\n")).toBe(true);
+    expect(isIndexHub('---\nname: a\nindex_hub: false\n---\n')).toBe(false);
+    expect(isIndexHub('---\nname: a\n---\nindex_hub: true\n')).toBe(false);
   });
 
   it('handles a directory without an index', () => {
