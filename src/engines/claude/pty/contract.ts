@@ -110,6 +110,8 @@ export interface PtyQueryOptions {
   rows?: number;
   /** How long a typed prompt may stay unseen in the transcript before the turn fails (default 30s). */
   promptDeliveryTimeoutMs?: number;
+  /** How long a slash command must leave the TUI quiet before its turn is closed (default 6s). */
+  slashQuietMs?: number;
   /**
    * Resolve an interactive tool that the TUI renders as a blocking menu.
    *
@@ -209,8 +211,12 @@ export interface PtyClaudeSession {
   readonly resumed?: boolean;
   /** Resolves once the TUI input box is ready to accept typing. */
   ready(): Promise<void>;
-  /** Type a prompt string into the TUI and submit it. */
-  typePrompt(text: string): Promise<void>;
+  /**
+   * Type a prompt string into the TUI and submit it. Waiting for an idle input
+   * box can take seconds; `shouldType` is called once that wait is over, right
+   * before the first keystroke — return false to drop the prompt.
+   */
+  typePrompt(text: string, shouldType?: () => boolean): Promise<void>;
   /**
    * Write raw bytes to the PTY (no prompt-submit framing). Used by the
    * interactive-tool keystroke layer to drive native TUI menus.

@@ -27,7 +27,7 @@ vi.mock('../src/engines/claude/pty/pty-session.js', () => ({
     resumed: true,
     jsonlPath: path.join(dir, 'sid.jsonl'),
     ready: async () => {},
-    typePrompt: async (t: string) => { ctl.typed.push(t); ctl.calls.push('type'); },
+    typePrompt: async (t: string, shouldType?: () => boolean) => { shouldType?.(); ctl.typed.push(t); ctl.calls.push('type'); },
     sendKeys: () => {},
     snapshot: () => '',
     screen: () => ctl.screen,

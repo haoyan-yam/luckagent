@@ -10,6 +10,7 @@
  */
 
 import type { RawJsonlRecord } from './contract.js';
+import { readTuiState } from './screen-state.js';
 
 /** How long after typing a prompt may stay unseen before we call it lost. */
 export const PROMPT_DELIVERY_TIMEOUT_MS = 30_000;
@@ -60,8 +61,9 @@ export function movesTranscript(prompt: string): boolean {
 
 /** claude is visibly working (status line sits just above the input box). */
 export function screenShowsBusy(screen: string): boolean {
-  const bottom = screen.split('\n').filter((l) => l.trim()).slice(-12).join('\n');
-  return /esc\s+to\s+interrupt|compacting/i.test(bottom);
+  if (readTuiState(screen).running) return true;
+  // Status line only (`✻ Compacting conversation…`), not chat text about compacting.
+  return screen.split('\n').filter((l) => l.trim()).slice(-12).some((l) => /^\s*[^\w\s]\s+Compacting\b.*…/i.test(l));
 }
 
 /** Screen text for a log line: blank rows dropped, size capped (bottom kept). */

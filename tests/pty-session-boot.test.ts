@@ -194,11 +194,77 @@ describe('PtyClaudeSession — idle-input timeout', () => {
     // An unknown blocking menu (large enough to push the first dialog out of the ring tail).
     fake.term!.emit('\x1b[2J\x1b[H' + ['·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110),
       'Some unexpected question', '❯ 1. First choice', '  2. Second choice'].join('\r\n'));
+    await new Promise((r) => setTimeout(r, 50)); // the screen grid updates asynchronously
     await s.waitForIdleInput();
     const call = s.log.warn.mock.calls.find((c: any[]) => c[1] === 'pty-session: idle-input wait timed out — typing anyway');
-    expect(call?.[0]).toMatchObject({ sessionId: s.sessionId, resumed: false, hasInputBox: true, running: false, menuUp: true });
+    expect(call?.[0]).toMatchObject({ sessionId: s.sessionId, resumed: false, hasInputBox: false, running: false, menuUp: true });
     expect(call[0].screen).toContain('Some unexpected question');
     expect(call[0].screen).toContain('❯ 1. First choice');
+    await s.dispose();
+  });
+});
+
+describe('PtyClaudeSession — idle detection reads the screen, not the output log', () => {
+  const RULE = '─'.repeat(120);
+  const frame = (footer: string) => '\x1b[2J\x1b[H' + [RULE, '❯ ', RULE, footer].join('\r\n');
+
+  it('a finished short turn is idle at once, though the log tail still has "esc to interrupt"', async () => {
+    const s = makeSession();
+    await new Promise((r) => setTimeout(r, 100));
+    fake.term!.emit(frame('  bypass permissions on · esc to interrupt'));
+    // claude clears only the hint, then prints nothing more.
+    fake.term!.emit('\x1b[4;25H\x1b[K');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.snapshot().slice(-700)).toContain('esc to interrupt');
+    expect(s.screen()).not.toContain('esc to interrupt');
+    const started = Date.now();
+    await s.waitForIdleInput();
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(s.log.warn).not.toHaveBeenCalled();
+    await s.dispose();
+  });
+
+  it('a long turn is not idle, though spinner output pushed the hint out of the log tail', async () => {
+    const s = makeSession();
+    await new Promise((r) => setTimeout(r, 100));
+    fake.term!.emit(frame('  bypass permissions on · esc to interrupt'));
+    fake.term!.emit('\x1b[10;1H✻ 1s'.repeat(400) + '\x1b[2;3H❯');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.snapshot().slice(-700)).not.toContain('esc to interrupt');
+    let idle = false;
+    const waiting = s.waitForIdleInput().then(() => { idle = true; });
+    await new Promise((r) => setTimeout(r, 2_000));
+    expect(idle).toBe(false);
+    fake.term!.emit(frame('  bypass permissions on')); // the turn ends
+    await waiting;
+    expect(s.log.warn).not.toHaveBeenCalled();
+    await s.dispose();
+  });
+
+  it('the safety second Enter is not pressed into a menu that already opened', async () => {
+    const menu = [RULE, '  Tea or coffee?', '  ❯ 1. Tea', '    2. Coffee', '  enter to select · esc to cancel'];
+    for (const [screen, enters] of [[menu, 1], [[RULE, '❯ ', RULE, '  bypass permissions on'], 2]] as const) {
+      const s = makeSession();
+      s.ready = async () => {}; // skip the fixed boot settle
+      await new Promise((r) => setTimeout(r, 100));
+      fake.term!.emit(frame('  bypass permissions on'));
+      await new Promise((r) => setTimeout(r, 50));
+      const typing = s.typePrompt('hi');
+      await vi.waitFor(() => expect(fake.term!.writes).toContain('\r'), { timeout: 5_000 });
+      fake.term!.emit('\x1b[2J\x1b[H' + screen.join('\r\n'));
+      await typing;
+      expect(fake.term!.writes.filter((k) => k === '\r')).toHaveLength(enters);
+      await s.dispose();
+    }
+  });
+
+  it('a turn stopped during the wait is dropped without a keystroke', async () => {
+    const s = makeSession();
+    await new Promise((r) => setTimeout(r, 100));
+    fake.term!.emit(frame('  bypass permissions on'));
+    await new Promise((r) => setTimeout(r, 50));
+    await s.typePrompt('别执行', () => false);
+    expect(fake.term!.writes).toEqual([]);
     await s.dispose();
   });
 });

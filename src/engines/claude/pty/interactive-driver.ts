@@ -25,24 +25,36 @@ import type {
   PtyInteractiveTool,
   PtyParsedQuestion,
 } from './contract.js';
+import { readTuiState } from './screen-state.js';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** How long to wait for a menu to render after the tool_use appears in jsonl. */
 const MENU_WAIT_MS = 20_000;
 const MENU_POLL_MS = 200;
-/** Only inspect the tail of the snapshot — the current screen is at the end. */
-const SNAPSHOT_TAIL = 4000;
 
-/** Poll the session snapshot tail until `test` matches or we time out. */
+/**
+ * The screen if a blocking menu can be on it, else ''. claude replaces the input
+ * box with the menu, so anything menu-like above an input box is chat text.
+ *
+ * Read the screen grid, not the output log (`snapshot()`): claude repaints only
+ * the cells that changed, so the log holds fragments of the menu's words and
+ * neither the menu nor its options can be matched in it.
+ */
+export function menuScreen(session: Pick<PtyClaudeSession, 'screen'>): string {
+  const screen = session.screen();
+  return readTuiState(screen).hasInputBox ? '' : screen;
+}
+
+/** Poll the menu screen until `test` matches or we time out. */
 async function waitForScreen(
   session: PtyClaudeSession,
-  test: (tail: string) => boolean,
+  test: (screen: string) => boolean,
   timeoutMs: number,
 ): Promise<boolean> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (test(session.snapshot().slice(-SNAPSHOT_TAIL))) return true;
+    if (test(menuScreen(session))) return true;
     await sleep(MENU_POLL_MS);
   }
   return false;
@@ -97,8 +109,8 @@ export async function driveInteractiveTool(args: {
 const EXITPLAN_MENU_WAIT_MS = 8_000;
 
 async function approveExitPlanMode(session: PtyClaudeSession, logger: Logger): Promise<void> {
-  // NOTE: the ANSI-stripped snapshot glues words together (no spaces), so all
-  // screen matching is done on the squished (whitespace-removed) text.
+  // All matching is done on squished (whitespace-removed) text, so line wraps
+  // and column padding don't matter.
   //
   // Under --dangerously-skip-permissions the interactive TUI usually
   // AUTO-PROCEEDS on ExitPlanMode with NO approval menu, so this is mostly
@@ -115,7 +127,7 @@ async function approveExitPlanMode(session: PtyClaudeSession, logger: Logger): P
   }
   // Let the menu settle (avoid catching a half-drawn frame).
   await sleep(300);
-  const digit = findBypassPermissionsDigit(session.snapshot().slice(-SNAPSHOT_TAIL));
+  const digit = findBypassPermissionsDigit(menuScreen(session));
   if (digit === null) {
     logger.warn('pty-driver: could not locate "Yes, and bypass permissions" option');
     return;
@@ -202,8 +214,8 @@ export function findBypassPermissionsDigit(tail: string): string | null {
 
 // ── AskUserQuestion ──────────────────────────────────────────────────────────
 
-/** Window to wait for the final "Review your answers / Submit answers" screen. */
-const REVIEW_WAIT_MS = 6_000;
+/** Typed when nobody answered: an empty answer would leave the menu open. */
+const NO_ANSWER = '用户未及时回复，请自行判断继续';
 
 /**
  * Drive a (possibly multi-question) AskUserQuestion. Verified TUI semantics
@@ -218,10 +230,10 @@ const REVIEW_WAIT_MS = 6_000;
  *     single-select question it submits outright (no review screen).
  *   - A MULTISELECT question: pressing each digit only TOGGLES its checkbox;
  *     it never advances. A single right-arrow (`\x1b[C`) then advances one tab.
- *   - After the last question the TUI shows `Review your answers … ❯ 1. Submit
- *     answers`. Enter confirms (the default). We do this ONCE, at the end —
- *     never inside a per-question step (which would submit prematurely while
- *     later questions are still unanswered).
+ *     For a lone multiSelect question the arrow only focuses its "Submit" row,
+ *     which needs an Enter.
+ *   - After the last of several questions the TUI shows a review screen with
+ *     `❯ 1. Submit answers`. The menu watcher in pty-query.ts confirms that one.
  */
 async function answerQuestions(
   session: PtyClaudeSession,
@@ -231,7 +243,7 @@ async function answerQuestions(
 ): Promise<void> {
   for (let i = 0; i < questions.length; i++) {
     const q = questions[i];
-    const answer = (answers[q.header] ?? answers[q.question] ?? '').trim();
+    const answer = (answers[q.header] ?? answers[q.question] ?? '').trim() || NO_ANSWER;
 
     // Discriminate the active tab by the focused question's first option label.
     // It appears only in the body of THIS question's tab — unlike the header,
@@ -241,8 +253,8 @@ async function answerQuestions(
     const ready = await waitForScreen(
       session,
       (t) => {
-        const s = squish(t);
-        return s.includes('entertoselect') && (marker === '' || s.includes(squish(marker)));
+        const menu = askMenuRows(t);
+        return menu !== null && (marker === '' || squish(menu.rows.join('')).includes(squish(marker)));
       },
       MENU_WAIT_MS,
     );
@@ -267,29 +279,11 @@ async function answerQuestions(
     }
     // Let the TUI advance to the next tab / the review screen.
     await sleep(700);
+    if (q.multiSelect && isOnSubmitRow(menuScreen(session))) {
+      session.sendKeys('\r');
+      await sleep(700);
+    }
   }
-
-  // Final submit. A lone single-select question already submitted on its digit
-  // (no review screen), so skip it. Any other shape — 2+ questions, or any
-  // multiSelect — lands on the review screen and needs a confirming Enter.
-  const needsReviewSubmit = questions.length > 1 || questions.some((q) => q.multiSelect);
-  if (!needsReviewSubmit) return;
-
-  const review = await waitForScreen(
-    session,
-    (t) => {
-      const s = squish(t);
-      return s.includes('submitanswers') || s.includes('reviewyouranswers') || s.includes('readytosubmit');
-    },
-    REVIEW_WAIT_MS,
-  );
-  if (!review) {
-    logger.warn('pty-driver: AskUserQuestion review/submit screen never appeared');
-    return;
-  }
-  await sleep(300);
-  logger.info('pty-driver: confirming AskUserQuestion (Submit answers)');
-  session.sendKeys('\r'); // "Submit answers" is the focused default
 }
 
 /** Use the "Type something" free-text option: digit → type text → Enter. */
@@ -317,14 +311,12 @@ async function answerFreeText(
  *   - A single right-arrow (`\x1b[C`) then advances ONE tab — to the next
  *     question, or to the Submit/Review tab if this was the last question.
  *
- * The final Submit-answers confirmation is handled ONCE by answerQuestions
- * after every question is answered — NOT here — so that a multiSelect that is
- * not the last question doesn't submit prematurely.
+ * answerQuestions presses the question's own "Submit" row if that is where the
+ * arrow ends up (a lone multiSelect question).
  *
  * The answer string is the comma-joined selected labels (e.g. "Cats, Birds"),
  * matching how the SDK/Feishu resolver hands back a multiSelect answer and how
- * the tool_result renders it. We split on commas and toggle each matched option.
- * Falls back to free-text if nothing matches (so claude still gets the string).
+ * the tool_result renders it. Anything else is typed in as free text.
  */
 async function answerMultiSelect(
   session: PtyClaudeSession,
@@ -332,47 +324,51 @@ async function answerMultiSelect(
   answer: string,
   logger: Logger,
 ): Promise<void> {
-  const wanted = answer
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const toggled: number[] = [];
-  for (const w of wanted) {
-    const idx = matchOptionIndex(q.options, w);
-    if (idx < 0) {
-      logger.warn({ header: q.header, label: w }, 'pty-driver: multiSelect option not matched');
-      continue;
-    }
-    if (toggled.includes(idx)) continue; // already on — avoid toggling back off
+  const toggled = matchSelectedOptions(q.options, answer);
+  if (!toggled) {
+    logger.info({ header: q.header }, 'pty-driver: multiSelect answer is free text');
+    await answerFreeText(session, q, answer, logger);
+    return;
+  }
+  for (const idx of toggled) {
     const digit = String(idx + 1); // menu is 1-based
     logger.info({ header: q.header, digit, label: q.options[idx] }, 'pty-driver: toggling multiSelect option');
     session.sendKeys(digit);
-    toggled.push(idx);
     await sleep(350);
-  }
-  if (toggled.length === 0) {
-    logger.warn({ header: q.header }, 'pty-driver: no multiSelect options matched — free-text fallback');
-    await answerFreeText(session, q, answer, logger);
-    return;
   }
   // multiSelect never auto-advances — right-arrow moves to the next tab.
   logger.info({ header: q.header, toggled }, 'pty-driver: advancing past multiSelect (→ next tab)');
   session.sendKeys('\x1b[C');
 }
 
-/** Case-insensitive, whitespace-insensitive option match. -1 if no match. */
+/**
+ * Index of the option the answer names (case / whitespace ignored), -1 if none.
+ * Whole label only: a reply that merely contains a label ("不要继续" for the
+ * option "继续") is the user's own text and must reach claude as such.
+ */
 export function matchOptionIndex(options: string[], answer: string): number {
-  if (!answer) return -1;
   const a = squish(answer);
-  for (let i = 0; i < options.length; i++) {
-    if (squish(options[i]) === a) return i;
+  return a ? options.findIndex((o) => squish(o) === a) : -1;
+}
+
+/**
+ * Indexes of a multiSelect answer, i.e. option labels joined with commas (the
+ * labels may contain commas themselves). Null if it is anything else.
+ */
+export function matchSelectedOptions(options: string[], answer: string): number[] | null {
+  const labels = options.map(squish);
+  const picked = new Set<number>();
+  let rest = squish(answer);
+  while (rest) {
+    let best = -1; // longest: one label may be the start of another
+    labels.forEach((l, i) => {
+      if (l && (rest === l || rest.startsWith(`${l},`)) && (best < 0 || l.length > labels[best].length)) best = i;
+    });
+    if (best < 0) return null;
+    picked.add(best);
+    rest = rest.slice(labels[best].length + 1);
   }
-  // Looser: option label contained in the answer or vice-versa.
-  for (let i = 0; i < options.length; i++) {
-    const o = squish(options[i]);
-    if (o && (a.includes(o) || o.includes(a))) return i;
-  }
-  return -1;
+  return picked.size > 0 ? [...picked] : null;
 }
 
 /** Lowercase + strip all whitespace (the ANSI strip glues words together). */
@@ -429,64 +425,110 @@ function matchOptionLine(line: string): { digit: number; rest: string; pointer: 
  * single-sub-question limitation) — but immediately, not after /stop.
  */
 export function parseAskMenuFromScreen(screen: string): { questions: ParsedAskQuestion[] } | null {
-  const sq = squish(screen);
-  // Footer is the reliable, wording-stable AskUserQuestion signal.
-  if (!(sq.includes('entertoselect') && sq.includes('esctocancel'))) return null;
-  const lines = screen.split('\n');
+  const menu = askMenuRows(screen);
+  if (!menu || isAskReviewScreen(screen)) return null;
+  const { rows, headerRow } = menu;
 
-  // Header: the focused tab/question label. Single-question shows "☐ Color";
-  // multi-question shows a tab bar "←  ☐ Fruit  ☐ Toppings  ✔ Submit  →" — take
-  // the first non-"Submit" tab label either way.
-  let header = '';
-  for (const line of lines) {
-    if (!/[☐✔☑▢◻]/.test(line)) continue;
-    for (const m of line.matchAll(/[☐✔☑▢◻]\s*([^☐✔☑▢◻→←]+)/g)) {
-      const lbl = m[1].trim();
-      if (lbl && !/^submit\b/i.test(lbl)) { header = lbl; break; }
-    }
-    if (header) break;
-  }
-
-  // Options: numbered lines, in order. Strip a `[ ]`/`[x]` checkbox (⟹ multi-
-  // select). Stop at the meta options ("Type something" / "Chat about this").
+  // Options: numbered lines, in order. Strip a `[ ]`/`[✔]` checkbox (⟹ multi-
+  // select). Skip the meta options ("Type something" / "Chat about this").
   const options: Array<{ label: string; description: string }> = [];
   let multiSelect = false;
   let firstOptionIdx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const opt = matchOptionLine(lines[i]);
+  for (let i = 0; i < rows.length; i++) {
+    const opt = matchOptionLine(rows[i]);
     if (!opt) continue;
     if (firstOptionIdx < 0) firstOptionIdx = i;
     let label = opt.rest;
-    const cb = /^\[([ xX])\]\s*(.*)$/.exec(label);
+    const cb = /^\[([ xX✔✓])\]\s*(.*)$/.exec(label);
     if (cb) { multiSelect = true; label = cb[2].trim(); }
     if (isMetaOption(label)) continue; // skip meta — the card re-adds free-text
-    // Description: the next non-blank line that isn't another option/separator.
-    let description = '';
-    for (let j = i + 1; j < lines.length; j++) {
-      const t = lines[j].trim();
-      if (!t) continue;
-      if (matchOptionLine(lines[j])) break;
-      if (/^[─—-]{3,}/.test(t) || squish(t).includes('entertoselect')) break;
-      description = t; break;
+    // Description: everything up to the next option / separator / footer.
+    const description: string[] = [];
+    for (let j = i + 1; j < rows.length; j++) {
+      if (matchOptionLine(rows[j]) || MENU_RULE.test(rows[j]) || ASK_FOOTER.test(squish(rows[j]))) break;
+      description.push(rows[j]);
     }
-    options.push({ label, description });
+    options.push({ label, description: joinWrapped(description) });
   }
   if (options.length === 0) return null;
 
-  // Question text: nearest non-blank line above the first option that isn't the
-  // tab bar or a separator.
-  let question = '';
-  for (let i = firstOptionIdx - 1; i >= 0; i--) {
-    const t = lines[i].trim();
-    if (!t) continue;
-    if (/[☐✔☑▢◻]/.test(t)) break; // reached the tab bar
-    if (/^[─—-]{3,}/.test(t)) continue;
-    question = t; break;
+  // Question text: what stands between the header and the first option. Without
+  // a header row, only the line right above the options is certain to be it.
+  const above = rows.slice(headerRow === null ? 0 : 1, firstOptionIdx).filter((r) => !MENU_RULE.test(r));
+  const question = joinWrapped(headerRow === null ? above.slice(-1) : above);
+
+  // The header must not change while the question is on screen (the watcher
+  // would surface it again), so nothing is taken from the new tab bar, whose
+  // tabs get a ✔ as options are toggled: `Ask  Fruit ✔   Colors   Submit`.
+  let header = '';
+  const single = /^\s*Ask\s+·\s+(.+)$/.exec(headerRow ?? '');
+  if (single) header = single[1].trim();
+  else if (headerRow && GLYPH_HEADER.test(headerRow)) {
+    for (const m of headerRow.matchAll(/[☐☒✔☑▢◻]\s*([^☐☒✔☑▢◻→←]+)/g)) {
+      const lbl = m[1].trim();
+      if (lbl && !/^submit\b/i.test(lbl)) { header = lbl; break; }
+    }
   }
 
   return {
     questions: [{ question, header: header || question.slice(0, 40), options, multiSelect }],
   };
+}
+
+const MENU_RULE = /^\s*[─—-]{3,}/;
+/** Footer of a menu waiting for a choice, squished (older builds / multiSelect). */
+const ASK_FOOTER = /(?:entertoselect|spacetotoggle).*esctocancel/;
+/** Header row of older builds: ` ☐ Color` or a tab bar `←  ☐ Fruit  ✔ Submit  →`. */
+const GLYPH_HEADER = /^\s*(?:←\s*)?[☐☒✔☑▢◻]\s/;
+
+/**
+ * The rows of the question menu on screen, or null if none is up. Starts at the
+ * menu's own header row: the chat above it stays visible and may well contain a
+ * numbered list, which must not be read as options.
+ */
+function askMenuRows(screen: string): { rows: string[]; headerRow: string | null } | null {
+  const rows = screen.split('\n').filter((r) => r.trim());
+  if (!ASK_FOOTER.test(squish(rows.slice(-2).join('')))) return null;
+  let y = askHeaderIndex(rows);
+  if (y < 0) y = rows.map((r) => GLYPH_HEADER.test(r)).lastIndexOf(true);
+  return y < 0 ? { rows, headerRow: null } : { rows: rows.slice(y), headerRow: rows[y] };
+}
+
+/**
+ * Index of the `Ask · Title` / `Ask  Tab1   Tab2   Submit` row, -1 if none. It
+ * follows the rule that tops the menu; in plan mode `Planning: <plan file>`
+ * (possibly wrapped) stands in between.
+ */
+function askHeaderIndex(rows: string[]): number {
+  for (let y = rows.length - 1; y > 0; y--) {
+    if (!/^\s*Ask\s/.test(rows[y])) continue;
+    for (let r = y - 1; r >= Math.max(0, y - 4); r--) {
+      if (!/^\s*─{20,}/.test(rows[r])) continue;
+      if (r === y - 1 || /^\s*Planning:/.test(rows[r + 1])) return y;
+      break;
+    }
+  }
+  return -1;
+}
+
+/** All sub-questions are answered and claude asks to submit them. */
+export function isAskReviewScreen(screen: string): boolean {
+  const bottomRows = screen.split('\n').filter((r) => r.trim()).slice(-5);
+  return bottomRows.some((r) => /^[❯>]?1\.submitanswers/.test(squish(r)));
+}
+
+/** The cursor is on the multiSelect's own "Submit" / "Next" row. */
+function isOnSubmitRow(screen: string): boolean {
+  return screen.split('\n').some((r) => /^\s*❯\s+(?:Submit|Next)\s*$/.test(r));
+}
+
+/** Undo the terminal's line wrapping; a wrapped question has a `│` margin. */
+function joinWrapped(rows: string[]): string {
+  const CJK = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+  return rows
+    .map((r) => r.replace(/^\s*│/, '').trim())
+    .filter(Boolean)
+    .reduce((a, b) => (!a ? b : CJK.test(a.slice(-1)) || CJK.test(b[0]) ? a + b : `${a} ${b}`), '');
 }
 
 /**
@@ -509,6 +551,8 @@ export function parseAskMenuFromScreen(screen: string): { questions: ParsedAskQu
  */
 export function isExitPlanMenu(tail: string): boolean {
   if (!parseSelectionMenu(tail)) return false; // no numbered menu on screen
+  // A question asked in plan mode shows the plan file too.
+  if (askHeaderIndex(tail.split('\n').filter((r) => r.trim())) >= 0) return false;
   // Primary signal: the plan file path claude renders on a plan-approval menu.
   if (/\.claude\/plans\//.test(tail)) return true;
   // Fallback: title phrasing (version-dependent, but we no longer rely on the

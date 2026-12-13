@@ -30,7 +30,8 @@ vi.mock('../src/engines/claude/pty/pty-session.js', () => ({
     const { typeError, ...rest } = ctl.next;
     const s: FakeSession & Record<string, unknown> = {
       ...rest,
-      typePrompt: vi.fn(async () => {
+      typePrompt: vi.fn(async (_text: string, shouldType?: () => boolean) => {
+        shouldType?.();
         if (typeError) throw typeError;
       }),
       fireExit: (code: number) => opts.onExit?.({ exitCode: code }),
@@ -119,7 +120,7 @@ describe('ptyQuery — session id reporting', () => {
     });
     send('hi');
     await settle();
-    expect(ctl.session!.typePrompt).toHaveBeenCalledWith('hi');
+    expect(ctl.session!.typePrompt).toHaveBeenCalledWith('hi', expect.any(Function));
     hookBridge.fireStop();
     const res = await nextResult(it);
     expect(res.is_error).toBe(false);
