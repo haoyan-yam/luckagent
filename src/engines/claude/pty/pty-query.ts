@@ -45,6 +45,14 @@ import { createPtyClaudeSession } from './pty-session.js';
 import { createJsonlScanner } from './jsonl-scanner.js';
 import { adaptJsonlRecord, synthesizeResult } from './message-adapter.js';
 import { createHookBridge } from './hook-bridge.js';
+import {
+  PROMPT_DELIVERY_TIMEOUT_MS,
+  movesTranscript,
+  promptArrivedIntact,
+  screenForLog,
+  screenShowsBusy,
+  submittedPromptText,
+} from './prompt-delivery.js';
 import { driveInteractiveTool, isExitPlanMenu, parseAskMenuFromScreen } from './interactive-driver.js';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -184,6 +192,11 @@ export const ptyQuery = (args: {
   // terminal `result` is emitted (Stop hook). The exit watchdog uses it to
   // decide whether an unexpected claude death orphaned an in-flight turn.
   let turnInFlight = false;
+  // The typed prompt we have not yet seen in the transcript (null = none).
+  let undelivered: { text: string } | null = null;
+  // A /clear-style command moved claude to another transcript file: the
+  // delivery check would only see silence, so it is off for this process.
+  let transcriptMoved = false;
   let session: ReturnType<typeof createPtyClaudeSession> | null = null;
   let scanner: ReturnType<typeof createJsonlScanner> | null = null;
   // Map the SDK-style systemPrompt ({type:'preset', append}) → --append flag.
@@ -270,6 +283,7 @@ export const ptyQuery = (args: {
       for await (const rec of scanner) {
         if (disposed) break;
         trackUsage(rec);
+        noteDelivery(rec);
         if (!sessionId) {
           const sid = (rec.sessionId ?? rec.session_id) as string | undefined;
           if (sid) sessionId = sid;
@@ -467,6 +481,12 @@ export const ptyQuery = (args: {
         if (!session) await boot; // ensure session exists
         if (!session || disposed) break;
         turnInFlight = true; // a new turn starts the moment we submit the prompt
+        const isSlash = text.trim().startsWith('/');
+        if (movesTranscript(text)) transcriptMoved = true;
+        // Arm BEFORE typing: the record lands while typePrompt is still in its
+        // double-Enter wait.
+        const delivery = isSlash || transcriptMoved ? null : { text };
+        undelivered = delivery;
         try {
           await session.typePrompt(text);
         } catch (err) {
@@ -494,7 +514,8 @@ export const ptyQuery = (args: {
         // synthesize a `result` ourselves. Custom-skill slash commands that DO
         // invoke the model show the "esc to interrupt" affordance → the watchdog
         // stands down and the normal Stop-hook path completes the turn.
-        if (text.trim().startsWith('/')) void watchSlashCommandCompletion();
+        if (isSlash) void watchSlashCommandCompletion();
+        else if (delivery) void watchPromptDelivery(delivery);
       }
     } catch (err) {
       logger.warn({ err }, 'ptyQuery: prompt loop ended with error');
@@ -505,6 +526,64 @@ export const ptyQuery = (args: {
     }
     // Prompt source finished (executor shutting down) → clean teardown.
     await dispose();
+  }
+
+  // ── Prompt delivery watchdog ───────────────────────────────────────────────
+  /** Clear the pending delivery once its prompt shows up in the transcript. */
+  function noteDelivery(rec: RawJsonlRecord): void {
+    if (!undelivered) return;
+    const received = submittedPromptText(rec);
+    if (received === null) return;
+    const { text } = undelivered;
+    undelivered = null;
+    if (!promptArrivedIntact(text, received)) {
+      // The turn runs, but on a damaged prompt (typically its start was eaten).
+      logger.warn(
+        { sessionId, typedLen: text.length, receivedLen: received.length, receivedHead: received.slice(0, 80) },
+        'ptyQuery: prompt reached the session incomplete',
+      );
+    }
+  }
+
+  /**
+   * Close the turn with an error when the prompt never reached the session.
+   * Without this nothing ends the turn (no model run → no Stop hook) and the
+   * chat stays "running" until the 1h idle timeout.
+   */
+  async function watchPromptDelivery(delivery: { text: string }): Promise<void> {
+    const timeoutMs = options.promptDeliveryTimeoutMs ?? PROMPT_DELIVERY_TIMEOUT_MS;
+    const stillLost = () => !disposed && turnInFlight && undelivered === delivery;
+    let quietSince = Date.now();
+    while (stillLost()) {
+      await sleep(Math.min(250, timeoutMs));
+      if (!stillLost() || !session) return;
+      let screen = '';
+      try { screen = session.screen(); } catch { /* best-effort */ }
+      // Compacting / running: the prompt may be queued behind it — keep waiting.
+      if (screenShowsBusy(screen)) { quietSince = Date.now(); continue; }
+      if (Date.now() - quietSince < timeoutMs) continue;
+
+      turnInFlight = false;
+      undelivered = null;
+      logger.error(
+        { sessionId, len: delivery.text.length, timeoutMs, screen: screenForLog(screen) },
+        'ptyQuery: prompt never reached the session — failing the turn',
+      );
+      // Clear whatever is left in the input box / dialog BEFORE ending the turn,
+      // so a resend is not typed on top of it.
+      try { await session.interrupt(); } catch { /* best-effort */ }
+      if (disposed) return;
+      out.enqueue({
+        ...synthesizeResult({
+          sessionId: errorSessionId(),
+          isError: true,
+          model: lastUsage.model,
+          usage: { inputTokens: lastUsage.inputTokens, outputTokens: lastUsage.outputTokens },
+        }),
+        errors: ['这条消息没有送进 Claude，没有开始处理。请重新发送一次。'],
+      });
+      return;
+    }
   }
 
   // ── Slash-command idle watchdog ────────────────────────────────────────────

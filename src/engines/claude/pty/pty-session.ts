@@ -17,6 +17,7 @@ const { Terminal } = xterm;
 type XtermTerminal = InstanceType<typeof Terminal>;
 import type { Logger } from '../../../utils/logger.js';
 import { claudeProjectsDir } from '../session-lister.js';
+import { screenForLog } from './prompt-delivery.js';
 import type {
   PtyClaudeSession as IPtyClaudeSession,
   PtyClaudeSessionOptions,
@@ -353,6 +354,7 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
     const start = Date.now();
     let idleSince = 0;
     let bypassAnswered = false;
+    let seen = { hasInputBox: false, running: false, menuUp: false };
     while (Date.now() - start < TIMEOUT) {
       const tail = this.snapshot().slice(-700);
       const sq = tail.toLowerCase().replace(/\s+/g, '');
@@ -395,6 +397,7 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
         sq.includes('shift+tabtoapprove') ||
         /❯\d\./.test(sq); // pointer on a numbered menu option
       const hasInputBox = tail.includes('❯');
+      seen = { hasInputBox, running, menuUp };
       if (hasInputBox && !running && !menuUp) {
         if (!idleSince) idleSince = Date.now();
         if (Date.now() - idleSince >= STABLE_MS) return;
@@ -403,7 +406,12 @@ class PtyClaudeSessionImpl implements IPtyClaudeSession {
       }
       await sleep(POLL);
     }
-    this.log.warn('pty-session: idle-input wait timed out — typing anyway');
+    // Log what claude was showing: this is the only evidence of WHY the input
+    // box was not idle, and the typed prompt may be about to vanish into it.
+    this.log.warn(
+      { sessionId: this.sessionId, resumed: this.resumed, ...seen, screen: screenForLog(this.screen()) },
+      'pty-session: idle-input wait timed out — typing anyway',
+    );
   }
 
   /**

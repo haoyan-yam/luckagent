@@ -108,6 +108,8 @@ export interface PtyQueryOptions {
   /** PTY geometry. Defaults: 120x40. */
   cols?: number;
   rows?: number;
+  /** How long a typed prompt may stay unseen in the transcript before the turn fails (default 30s). */
+  promptDeliveryTimeoutMs?: number;
   /**
    * Resolve an interactive tool that the TUI renders as a blocking menu.
    *

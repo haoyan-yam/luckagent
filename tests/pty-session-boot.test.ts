@@ -137,7 +137,7 @@ async function waitIdle(s: any): Promise<void> {
   await s.waitForIdleInput();
   // Must reach a genuinely idle input box, not the 15s "typing anyway" timeout.
   expect(Date.now() - started).toBeLessThan(8_000);
-  expect(s.log.warn).not.toHaveBeenCalledWith('pty-session: idle-input wait timed out — typing anyway');
+  expect(s.log.warn).not.toHaveBeenCalledWith(expect.anything(), 'pty-session: idle-input wait timed out — typing anyway');
 }
 
 describe('PtyClaudeSession — bypass disclaimer', () => {
@@ -182,6 +182,23 @@ describe('PtyClaudeSession — bypass disclaimer', () => {
     expect(t.writes).not.toContain('\r');
     expect(t.writes).not.toContain('\x1b'); // Esc = "No, exit" too
     expect(t.exitCode).toBeNull();
+    await s.dispose();
+  });
+});
+
+describe('PtyClaudeSession — idle-input timeout', () => {
+  it('logs what claude was showing and why it did not count as idle', async () => {
+    fake.variant = 'indexless';
+    const s = makeSession();
+    await new Promise((r) => setTimeout(r, 100));
+    // An unknown blocking menu (large enough to push the first dialog out of the ring tail).
+    fake.term!.emit('\x1b[2J\x1b[H' + ['·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110),
+      'Some unexpected question', '❯ 1. First choice', '  2. Second choice'].join('\r\n'));
+    await s.waitForIdleInput();
+    const call = s.log.warn.mock.calls.find((c: any[]) => c[1] === 'pty-session: idle-input wait timed out — typing anyway');
+    expect(call?.[0]).toMatchObject({ sessionId: s.sessionId, resumed: false, hasInputBox: true, running: false, menuUp: true });
+    expect(call[0].screen).toContain('Some unexpected question');
+    expect(call[0].screen).toContain('❯ 1. First choice');
     await s.dispose();
   });
 });
