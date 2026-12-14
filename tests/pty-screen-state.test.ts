@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { readTuiState } from '../src/engines/claude/pty/screen-state.js';
+import { RESUME_FULL, readTuiState, resumeMenuFocus } from '../src/engines/claude/pty/screen-state.js';
+import { parseAskMenuFromScreen } from '../src/engines/claude/pty/interactive-driver.js';
 import { screenShowsBusy } from '../src/engines/claude/pty/prompt-delivery.js';
 
 /** Screens below are captured from claude 2.1.346 at 120x40. */
@@ -53,6 +54,24 @@ describe('readTuiState — no input box', () => {
   it('a dialog whose pointer has no number, under a rule', () => {
     const screen = [RULE, '  Resume?', '  ❯ Resume from summary', '    Resume full session as-is', '  Enter to confirm · Esc to cancel'].join('\n');
     expect(readTuiState(screen)).toEqual({ hasInputBox: false, running: false, menuUp: true });
+  });
+
+  it('resume menu (real screen, claude 2.1.346): tells which option the pointer is on', () => {
+    const screen = (focus: number) => ['❯ 在吗', '✻ Baked for 10m 52s · done 12:32 PM', RULE,
+      '  This session is 1h 11m old and 162.7k tokens.',
+      '  Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less.',
+      ...['Resume from summary (instant, recommended)', 'Resume full session as-is', "Don't ask again"]
+        .map((o, i) => `  ${i === focus ? '❯' : ' '} ${i + 1}. ${o}`),
+      '  enter to confirm · esc to cancel'].join('\n');
+    expect(resumeMenuFocus(screen(0))).toBe('Resume from summary (instant, recommended)');
+    expect(resumeMenuFocus(screen(1))).toBe(RESUME_FULL);
+    expect(resumeMenuFocus(screen(2))).toBe("Don't ask again");
+    expect(readTuiState(screen(0)).menuUp).toBe(true);
+    // Not a question of the model's: no question card for it.
+    expect(parseAskMenuFromScreen(screen(0))).toBeNull();
+    // Quoted in the chat above an idle input box, or another menu: not ours.
+    expect(resumeMenuFocus([screen(0), RULE, '❯ ', RULE, '  ⏵⏵ bypass permissions on'].join('\n'))).toBeNull();
+    expect(resumeMenuFocus([RULE, '  ❯ 1. Tea', '    2. Coffee', '  enter to select · esc to cancel'].join('\n'))).toBeNull();
   });
 
   it('a panel, an echoed prompt, or a blank screen is not an input box', () => {

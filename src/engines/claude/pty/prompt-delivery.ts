@@ -15,6 +15,12 @@ import { readTuiState } from './screen-state.js';
 /** How long after typing a prompt may stay unseen before we call it lost. */
 export const PROMPT_DELIVERY_TIMEOUT_MS = 30_000;
 
+/**
+ * Nothing was typed: a menu we do not know is up and would take the keystrokes
+ * as its answer. claude itself is fine, so this must not count as a crash.
+ */
+export class MenuBlockedError extends Error {}
+
 /** User-role text claude writes by itself — never a prompt we typed. */
 const SYNTHETIC_USER_TEXT = /^\s*(?:<command-name>|<command-message>|<local-command-|<task-notification|\[Request interrupted)/;
 

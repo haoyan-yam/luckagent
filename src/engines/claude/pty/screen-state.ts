@@ -36,6 +36,33 @@ function findInputBox(rows: string[]): { top: number; bottom: number } | null {
   return null;
 }
 
+/** Menu rows are read from the bottom of the screen only: chat text above may quote them. */
+function bottomRowsOf(screen: string): string[] {
+  return screen.split('\n').filter((r) => r.trim()).slice(-12);
+}
+
+/**
+ * `claude --resume` of a session that is both old and large asks first:
+ *
+ *     This session is 1h 11m old and 162.7k tokens.
+ *     ❯ 1. Resume from summary (instant, recommended)
+ *       2. Resume full session as-is
+ *       3. Don't ask again
+ *     enter to confirm · esc to cancel
+ */
+export const RESUME_FULL = 'Resume full session as-is';
+
+/** The option the resume menu's pointer is on, or null when that menu is not up. */
+export function resumeMenuFocus(screen: string): string | null {
+  if (!readTuiState(screen).menuUp) return null;
+  const rows = bottomRowsOf(screen).map((r) => r.replace(/^\s*[│|]?\s*/, ''));
+  const option = (r: string) => r.replace(/^❯\s*/, '').replace(/^\d+\.\s*/, '').trim();
+  if (!rows.some((r) => option(r).startsWith(RESUME_FULL))) return null;
+  // The last one: an echoed prompt in the chat above starts with ❯ too.
+  const focused = rows.filter((r) => r.startsWith('❯')).at(-1);
+  return focused ? option(focused) : null;
+}
+
 export function readTuiState(screen: string): TuiState {
   const rows = screen.split('\n');
   const box = findInputBox(rows);
@@ -51,7 +78,7 @@ export function readTuiState(screen: string): TuiState {
     };
   }
   // No input box: a menu / dialog replaced it, or claude is still drawing.
-  const bottomRows = rows.filter((r) => r.trim()).slice(-12);
+  const bottomRows = bottomRowsOf(screen);
   const squished = bottomRows.join('').toLowerCase().replace(/\s+/g, '');
   return {
     hasInputBox: false,

@@ -101,6 +101,7 @@ vi.mock('node-pty', () => ({
 }));
 
 const { createPtyClaudeSession } = await import('../src/engines/claude/pty/pty-session.js');
+const { MenuBlockedError } = await import('../src/engines/claude/pty/prompt-delivery.js');
 const { claudeProjectsDir } = await import('../src/engines/claude/session-lister.js');
 
 function logger() {
@@ -186,8 +187,64 @@ describe('PtyClaudeSession — bypass disclaimer', () => {
   });
 });
 
+describe('PtyClaudeSession — resume menu', () => {
+  const RULE = '─'.repeat(120);
+  const OPTIONS = ['Resume from summary (instant, recommended)', 'Resume full session as-is', "Don't ask again"];
+
+  /** Real menu of claude 2.1.346 (Samsclubbot, 2026-12-14 13:44), reacting to keys after `lag` ms. */
+  async function openMenu(opts: { lag?: number; focus?: number; frozen?: boolean } = {}) {
+    const s = makeSession();
+    await new Promise((r) => setTimeout(r, 100));
+    const t = fake.term as any;
+    const picked: string[] = [];
+    let focus = opts.focus ?? 0;
+    const draw = () => t.emit('\x1b[2J\x1b[H' + ['❯ 1. 上一条消息', '⏺ 好的', RULE,
+      '  This session is 1h 11m old and 162.7k tokens.',
+      '  Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less.',
+      ...OPTIONS.map((o, i) => `  ${i === focus ? '❯' : ' '} ${i + 1}. ${o}`),
+      '  enter to confirm · esc to cancel'].join('\r\n'));
+    t.write = (k: string) => {
+      t.writes.push(k);
+      if (opts.frozen) return;
+      setTimeout(() => {
+        if (picked.length) return;
+        if (k === '\x1b[B') { focus = (focus + 1) % OPTIONS.length; draw(); }
+        if (k === '\r') {
+          picked.push(OPTIONS[focus]);
+          t.emit('\x1b[2J\x1b[H' + [RULE, '❯ ', RULE, '  ⏵⏵ bypass permissions on'].join('\r\n'));
+        }
+      }, opts.lag ?? 20);
+    };
+    draw();
+    await new Promise((r) => setTimeout(r, 50));
+    return { s, t, picked };
+  }
+
+  it.each([
+    ['pointer on the first option', {}, ['\x1b[B', '\r']],
+    ['claude reacts slowly: waits for the pointer, no extra key', { lag: 900 }, ['\x1b[B', '\r']],
+    ['pointer on the last option: wraps around', { focus: 2 }, ['\x1b[B', '\x1b[B', '\r']],
+    ['pointer already there', { focus: 1 }, ['\r']],
+  ])('%s → resumes the full session, then is idle', async (_name, opts, keys) => {
+    const { s, t, picked } = await openMenu(opts);
+    await s.waitForIdleInput();
+    expect(picked).toEqual(['Resume full session as-is']);
+    expect(t.writes).toEqual(keys);
+    expect(s.log.warn).not.toHaveBeenCalled();
+    await s.dispose();
+  });
+
+  it('pointer does not move: nothing is confirmed or typed, the turn fails', async () => {
+    const { s, t } = await openMenu({ frozen: true });
+    s.ready = async () => {};
+    await expect(s.typePrompt('3 点开会')).rejects.toBeInstanceOf(MenuBlockedError);
+    expect(t.writes).toEqual(['\x1b[B']);
+    await s.dispose();
+  });
+});
+
 describe('PtyClaudeSession — idle-input timeout', () => {
-  it('logs what claude was showing and why it did not count as idle', async () => {
+  it('unknown menu: logs what claude was showing, types nothing into it', async () => {
     fake.variant = 'indexless';
     const s = makeSession();
     await new Promise((r) => setTimeout(r, 100));
@@ -195,13 +252,27 @@ describe('PtyClaudeSession — idle-input timeout', () => {
     fake.term!.emit('\x1b[2J\x1b[H' + ['·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110), '·'.repeat(110),
       'Some unexpected question', '❯ 1. First choice', '  2. Second choice'].join('\r\n'));
     await new Promise((r) => setTimeout(r, 50)); // the screen grid updates asynchronously
-    await s.waitForIdleInput();
-    const call = s.log.warn.mock.calls.find((c: any[]) => c[1] === 'pty-session: idle-input wait timed out — typing anyway');
+    s.ready = async () => {};
+    await expect(s.typePrompt('在吗')).rejects.toBeInstanceOf(MenuBlockedError);
+    expect(fake.term!.writes).toEqual([]);
+    const call = s.log.error.mock.calls.find((c: any[]) => c[1] === 'pty-session: a menu is blocking the input box — prompt not typed');
     expect(call?.[0]).toMatchObject({ sessionId: s.sessionId, resumed: false, hasInputBox: false, running: false, menuUp: true });
     expect(call[0].screen).toContain('Some unexpected question');
     expect(call[0].screen).toContain('❯ 1. First choice');
     await s.dispose();
   });
+
+  it('no menu, just no idle input box: still types', async () => {
+    const s = makeSession();
+    s.ready = async () => {};
+    await new Promise((r) => setTimeout(r, 100));
+    fake.term!.emit('\x1b[2J\x1b[Hsomething unrecognised');
+    await new Promise((r) => setTimeout(r, 50));
+    await s.typePrompt('hi');
+    expect(fake.term!.writes.slice(0, 3)).toEqual(['h', 'i', '\r']);
+    expect(s.log.warn).toHaveBeenCalledWith(expect.objectContaining({ menuUp: false }), 'pty-session: idle-input wait timed out — typing anyway');
+    await s.dispose();
+  }, 25_000);
 });
 
 describe('PtyClaudeSession — idle detection reads the screen, not the output log', () => {

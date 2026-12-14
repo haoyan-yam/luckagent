@@ -13,9 +13,10 @@ import { botSessionSettings } from '../auth-env.js';
  *   - JsonlScanner      — tails the session jsonl, yielding raw records.
  *   - messageAdapter    — raw record → SDKMessage (the shape stream-processor
  *     already understands).
- *   - PtyHookBridge     — settings.json command hooks; the Stop hook fires
- *     onTurnComplete, which we turn into a synthesized terminal `result`
- *     SDKMessage (interactive jsonl has no explicit result line).
+ *   - PtyHookBridge     — settings.json command hooks; the Stop hook (or
+ *     StopFailure, when an API error ended the turn) fires onTurnComplete,
+ *     which we turn into a synthesized terminal `result` SDKMessage
+ *     (interactive jsonl has no explicit result line).
  *
  * Concurrency model: one unified AsyncQueue<SDKMessage> (`out`) is the single
  * output channel the caller iterates. Three detached loops feed/drive it:
@@ -40,12 +41,14 @@ import type {
   PtyUserMessage,
   PtyHookBridge,
   RawJsonlRecord,
+  TurnFailure,
 } from './contract.js';
 import { createPtyClaudeSession } from './pty-session.js';
 import { createJsonlScanner } from './jsonl-scanner.js';
 import { adaptJsonlRecord, synthesizeResult } from './message-adapter.js';
 import { createHookBridge } from './hook-bridge.js';
 import {
+  MenuBlockedError,
   PROMPT_DELIVERY_TIMEOUT_MS,
   isInterruptRecord,
   movesTranscript,
@@ -191,6 +194,9 @@ export const ptyQuery = (args: {
   // Mutable per-run state.
   let sessionId = options.resume ?? '';
   let lastUsage: UsageAccum = {};
+  // The model's latest text in this turn. Not part of lastUsage: that is taken
+  // when the hook fires, before the turn's last records have been read.
+  let replyText = '';
   let disposed = false;
   // True between the moment a prompt arrives and the moment that turn's
   // terminal `result` is emitted (Stop hook). The exit watchdog uses it to
@@ -254,13 +260,14 @@ export const ptyQuery = (args: {
     });
 
     // Stop-hook → synthesize a terminal `result` after a short drain delay.
-    hookBridge.onTurnComplete(() => {
+    hookBridge.onTurnComplete((failure) => {
       if (disposed) return;
+      if (failure) logger.warn({ sessionId, turnInFlight, ...failure }, 'ptyQuery: API error ended the turn');
       if (turnInFlight && (!promptTyped || promptQueued)) {
         logger.info({ promptTyped, promptQueued }, 'ptyQuery: Stop hook of earlier work — current turn goes on');
         // In case we are wrong about the queue (its records are read with a
         // delay) and this was our own Stop: don't wait for another one forever.
-        if (promptQueued) void watchForSilentEnd(turnSeq);
+        if (promptQueued) void watchForSilentEnd(turnSeq, failure);
         return;
       }
       const turn = turnSeq;
@@ -273,13 +280,7 @@ export const ptyQuery = (args: {
       setTimeout(() => {
         // A new turn started during the drain: this result is not its result.
         if (disposed || turnSeq !== turn) return;
-        out.enqueue(
-          synthesizeResult({
-            sessionId,
-            model: usage.model,
-            usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens },
-          }),
-        );
+        out.enqueue(turnEndResult(usage, failure));
       }, RESULT_DRAIN_MS);
     });
 
@@ -303,6 +304,26 @@ export const ptyQuery = (args: {
     // would make it spawn a fresh claude on every message with no limit.
     void dispose(err instanceof Error ? err : new Error(`claude boot failed: ${String(err)}`));
   });
+
+  /** The `result` for a turn that ran to its end, or that an API error ended. */
+  function turnEndResult(usage: UsageAccum, failure?: TurnFailure): SDKMessage {
+    const reply = replyText;
+    replyText = '';
+    const result = synthesizeResult({
+      sessionId,
+      isError: Boolean(failure),
+      // The error text is the last thing claude wrote and took the reply's place
+      // on the card: put the model's own words back, the error has its own line.
+      resultText: failure ? reply : undefined,
+      model: usage.model,
+      usage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens },
+    });
+    if (failure) {
+      const reason = failure.message ?? failure.error ?? 'unknown error';
+      result.errors = [`Claude 接口报错，这次没有跑完：${reason}\n请稍后重新发送，或发「继续」接着做。`];
+    }
+    return result;
+  }
 
   // ── Scanner loop ─────────────────────────────────────────────────────────
   async function runScanner(): Promise<void> {
@@ -481,6 +502,13 @@ export const ptyQuery = (args: {
   function trackUsage(rec: RawJsonlRecord): void {
     if (rec.type !== 'assistant') return;
     const msg = rec.message as Record<string, unknown> | undefined;
+    // Text claude wrote itself (API errors): no model call, its zeros are not usage.
+    if (msg?.model === '<synthetic>') return;
+    if (Array.isArray(msg?.content)) {
+      for (const b of msg.content as Array<{ type?: string; text?: string }>) {
+        if (b?.type === 'text' && b.text?.trim()) replyText = b.text;
+      }
+    }
     const usage = msg?.usage as Record<string, unknown> | undefined;
     if (!usage) return;
     const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
@@ -515,6 +543,7 @@ export const ptyQuery = (args: {
         turnInFlight = true;
         promptTyped = false;
         promptQueued = false;
+        replyText = '';
         pending.enqueue({ text, turn: ++turnSeq });
       }
       pending.finish();
@@ -539,6 +568,24 @@ export const ptyQuery = (args: {
         try {
           await session.typePrompt(text, () => (promptTyped = !isStopped()));
         } catch (err) {
+          if (err instanceof MenuBlockedError) {
+            // Stopped meanwhile: interrupt() closed the turn and the menu.
+            if (disposed || isStopped() || !turnInFlight || turnSeq !== turn) continue;
+            turnInFlight = false;
+            undelivered = null;
+            out.enqueue({
+              ...synthesizeResult({
+                sessionId: errorSessionId(),
+                isError: true,
+                model: lastUsage.model,
+                usage: { inputTokens: lastUsage.inputTokens, outputTokens: lastUsage.outputTokens },
+              }),
+              errors: ['Claude 停在一个需要选择的界面上，这条消息没有送进去。已尝试关闭该界面，请重新发送一次。'],
+            });
+            // A resend cannot overtake this: this loop types it, after we return.
+            await session.interrupt();
+            continue;
+          }
           // typePrompt failed (blocked boot dialog, claude died mid-type …).
           // Close the turn with the cause instead of leaving it to the stream
           // ending silently.
@@ -656,7 +703,7 @@ export const ptyQuery = (args: {
    * Skill commands that run a normal turn do fire Stop, which ends the turn
    * (turnInFlight = false) and stands this watcher down.
    */
-  async function watchForSilentEnd(turn: number): Promise<void> {
+  async function watchForSilentEnd(turn: number, failure?: TurnFailure): Promise<void> {
     const active = () => !disposed && turnInFlight && turnSeq === turn;
     let sawRunning = false;
     let quietSince = Date.now();
@@ -674,13 +721,7 @@ export const ptyQuery = (args: {
         // /cost, /help … leave a panel open that would swallow the next prompt.
         if (!state.hasInputBox) session?.sendKeys('\x1b');
         logger.info({ sawRunning }, 'ptyQuery: turn ended without a Stop hook — synthesizing result');
-        out.enqueue(
-          synthesizeResult({
-            sessionId,
-            model: lastUsage.model,
-            usage: { inputTokens: lastUsage.inputTokens, outputTokens: lastUsage.outputTokens },
-          }),
-        );
+        out.enqueue(turnEndResult(lastUsage, failure));
         return;
       }
       await sleep(Math.min(300, SLASH_QUIET_MS));

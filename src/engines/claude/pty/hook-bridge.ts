@@ -6,7 +6,8 @@
  * This bridge:
  *   1. Generates a settings.json with command hooks pointing at small shell
  *      snippets that write sentinel/event files.
- *   2. Watches the Stop sentinel to fire `onTurnComplete`.
+ *   2. Watches the Stop sentinel and the StopFailure files to fire
+ *      `onTurnComplete`.
  *   3. Tails the team-event file to fire `onTeamEvent`.
  *
  * NOTE: PreToolUse(AskUserQuestion) interactive answering is OUT OF SCOPE for
@@ -18,14 +19,16 @@
 
 import {
   mkdirSync, writeFileSync, rmSync, existsSync, watch,
-  openSync, readSync, statSync, closeSync,
+  openSync, readSync, readFileSync, statSync, closeSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { FSWatcher } from 'node:fs';
-import type { PtyHookBridge } from './contract.js';
+import type { PtyHookBridge, TurnFailure } from './contract.js';
 import { buildGuardHookScript, defaultDenialLogPath } from '../../../utils/memory-export-guard.js';
+
+const STOP_FAILURE_FILE = /^stop-failure-\d+\.json$/;
 
 export interface HookBridgeOptions {
   /**
@@ -57,7 +60,7 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
   const settingsPath = join(bridgeDir, 'settings.json');
   const guardScriptPath = join(bridgeDir, 'memory-guard.cjs'); // [design-note U]
 
-  let turnCb: (() => void) | null = null;
+  let turnCb: ((failure?: TurnFailure) => void) | null = null;
   let teamCb: ((event: { kind: string; payload: unknown }) => void) | null = null;
 
   let sentinelWatcher: FSWatcher | null = null;
@@ -71,6 +74,12 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
     // Stop hook: Claude pipes hook JSON on stdin to the command.
     // We `cat` stdin into the sentinel file so the watcher sees it change.
     const stopCommand = `cat > ${sentinelPath}`;
+
+    // StopFailure hook: fires INSTEAD of Stop when an API error ends the turn
+    // (claude gave up retrying, bad key, usage limit …). One file per event,
+    // renamed into place: in an outage the main turn and its subagents fail
+    // together, and we must read each payload, whole, to tell them apart.
+    const stopFailureCommand = `cat > ${bridgeDir}/stop-failure-$$.tmp && mv -f ${bridgeDir}/stop-failure-$$.tmp ${bridgeDir}/stop-failure-$$.json`;
 
     // [design-note U] 记忆库出站闸门：PTY 后端的 claude 只认 --settings 里的 command 钩子，
     // 把与进程内同源的分类逻辑生成为独立脚本，Bash 调用前逐条判定，命中即 deny。
@@ -88,6 +97,11 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
       Stop: [
         {
           hooks: [{ type: 'command', command: stopCommand }],
+        },
+      ],
+      StopFailure: [
+        {
+          hooks: [{ type: 'command', command: stopFailureCommand }],
         },
       ],
     };
@@ -124,7 +138,7 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
 
   // ── onTurnComplete ───────────────────────────────────────────────────────
 
-  function onTurnComplete(cb: () => void): void {
+  function onTurnComplete(cb: (failure?: TurnFailure) => void): void {
     turnCb = cb;
     startSentinelWatcher();
   }
@@ -138,6 +152,10 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
     sentinelWatcher = watch(watchDir, (eventType, filename) => {
+      if (filename && STOP_FAILURE_FILE.test(filename)) {
+        handleStopFailure(join(bridgeDir, filename));
+        return;
+      }
       if (filename !== 'stop.flag') return;
       // Debounce — fs.watch can fire multiple events for a single write.
       if (debounceTimer) clearTimeout(debounceTimer);
@@ -152,6 +170,27 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
     sentinelWatcher.on('error', () => {
       // Silently ignore watch errors (e.g. dir removed).
     });
+  }
+
+  function handleStopFailure(file: string): void {
+    if (disposed) return;
+    let raw: string;
+    try {
+      raw = readFileSync(file, 'utf8');
+      rmSync(file, { force: true });
+    } catch {
+      return; // a second watch event for a file we already took
+    }
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = (JSON.parse(raw) ?? {}) as Record<string, unknown>;
+    } catch {
+      // Unreadable payload: better to end the turn than to leave it hanging.
+    }
+    // A subagent's failure. The main turn goes on (claude hands it the error).
+    if (payload.agent_id) return;
+    const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    turnCb?.({ message: str(payload.last_assistant_message), error: str(payload.error) });
   }
 
   // ── onTeamEvent ──────────────────────────────────────────────────────────

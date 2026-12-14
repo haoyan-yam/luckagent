@@ -328,12 +328,20 @@ export type SynthesizeResult = (args: SynthesizeResultArgs) => SDKMessage;
 
 // ── Hook bridge (W2/W4) ──────────────────────────────────────────────────────
 
+/** Why a turn ended without finishing, from the StopFailure hook payload. */
+export interface TurnFailure {
+  /** What claude told the user, e.g. "API Error: Connection dropped (ECONNRESET). …". */
+  message?: string;
+  /** Error class, e.g. "server_error", "rate_limit", "authentication_failed". */
+  error?: string;
+}
+
 /**
  * In SDK mode hooks are JS callbacks invoked in-process. In PTY mode the
  * spawned `claude` runs hooks as shell `command`s defined in --settings json.
  * The hook bridge is the file/fifo channel that turns those shell invocations
  * back into in-process signals:
- *   - Stop hook → fires `onTurnComplete` (drives result synthesis)
+ *   - Stop / StopFailure hook → fires `onTurnComplete` (drives result synthesis)
  *   - TaskCreated/TaskCompleted/TeammateIdle → fire `onTeamEvent`
  *   - PreToolUse(AskUserQuestion) → harder; phase 2 (questions). For phase 1 we
  *     can omit interactive question answering and document the gap.
@@ -344,8 +352,12 @@ export type SynthesizeResult = (args: SynthesizeResultArgs) => SDKMessage;
 export interface PtyHookBridge {
   /** Absolute path of the generated settings.json (with command hooks). */
   writeSettings(overrides?: { apiKeyHelper?: string; env?: Record<string, string> }): Promise<string>;
-  /** Register the per-turn completion callback (Stop hook sentinel). */
-  onTurnComplete(cb: () => void): void;
+  /**
+   * Register the per-turn completion callback. Called without an argument on a
+   * normal end (Stop hook), with the failure when an API error ended the turn
+   * (StopFailure hook; claude then fires no Stop).
+   */
+  onTurnComplete(cb: (failure?: TurnFailure) => void): void;
   /** Register team-event callback (TaskCreated/Completed/TeammateIdle). */
   onTeamEvent(cb: (event: { kind: string; payload: unknown }) => void): void;
   /** Tear down watchers/fifos. */
