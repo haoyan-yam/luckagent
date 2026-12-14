@@ -24,6 +24,11 @@ export class MenuBlockedError extends Error {}
 /** User-role text claude writes by itself — never a prompt we typed. */
 const SYNTHETIC_USER_TEXT = /^\s*(?:<command-name>|<command-message>|<local-command-|<task-notification|\[Request interrupted)/;
 
+/** A finished background task reporting in, queued next to our prompts. */
+export function isTaskNotification(content: unknown): boolean {
+  return typeof content === 'string' && /^\s*<task-notification/.test(content);
+}
+
 /** The record claude writes last when a running turn is interrupted. */
 export function isInterruptRecord(rec: RawJsonlRecord): boolean {
   if (rec.type !== 'user' || rec.isSidechain) return false;
@@ -54,6 +59,12 @@ export function submittedPromptText(rec: RawJsonlRecord): string | null {
   }
   if (!text?.trim() || SYNTHETIC_USER_TEXT.test(text)) return null;
   return text;
+}
+
+/** When claude wrote the record (epoch ms); now, when it does not say. */
+export function recordTime(rec: RawJsonlRecord): number {
+  const at = typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : NaN;
+  return Number.isNaN(at) ? Date.now() : at;
 }
 
 /** Whitespace / control bytes are not preserved by the TUI — ignore them. */

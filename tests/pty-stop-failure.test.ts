@@ -26,13 +26,14 @@ describe('hook bridge — StopFailure', () => {
     const bridge = createHookBridge();
     const settings = JSON.parse(fs.readFileSync(await bridge.writeSettings(), 'utf8'));
     const ends: unknown[] = [];
-    bridge.onTurnComplete((failure) => ends.push(failure ?? 'stop'));
+    const times: number[] = [];
+    bridge.onTurnComplete((failure, at) => { ends.push(failure ?? 'stop'); times.push(at!); });
     await wait(100); // fs.watch start-up
     const fire = (event: 'Stop' | 'StopFailure', body: unknown) => new Promise<void>((resolve, reject) => {
       const p = execFile('/bin/sh', ['-c', settings.hooks[event][0].hooks[0].command], (err) => (err ? reject(err) : resolve()));
       p.stdin!.end(typeof body === 'string' ? body : JSON.stringify(body));
     });
-    return { bridge, ends, fire };
+    return { bridge, ends, times, fire };
   }
 
   it('reports the API error once; a normal Stop carries no failure', async () => {
@@ -59,6 +60,26 @@ describe('hook bridge — StopFailure', () => {
     expect(ends).toHaveLength(1);
     await bridge.dispose();
   });
+
+  it('every Stop is reported exactly once, with the time the hook ran', async () => {
+    // macOS splits one write into two events ~50ms apart now and then (1 in 40).
+    const { bridge, ends, times, fire } = await setup();
+    for (let i = 1; i <= 25; i++) {
+      const before = Date.now();
+      await fire('Stop', { hook_event_name: 'Stop' });
+      const after = Date.now();
+      await vi.waitFor(() => expect(ends.length).toBeGreaterThanOrEqual(i), { timeout: 3000 });
+      await wait(80);
+      expect(ends).toHaveLength(i);
+      expect(times[i - 1]).toBeGreaterThanOrEqual(before - 1);
+      expect(times[i - 1]).toBeLessThanOrEqual(after + 1);
+    }
+    await Promise.all(Array.from({ length: 5 }, () => fire('Stop', { hook_event_name: 'Stop' })));
+    await vi.waitFor(() => expect(ends).toHaveLength(30), { timeout: 3000 });
+    await wait(200);
+    expect(ends).toEqual(Array(30).fill('stop'));
+    await bridge.dispose();
+  }, 30_000);
 
   it('an unreadable payload still ends the turn', async () => {
     const { bridge, ends, fire } = await setup();

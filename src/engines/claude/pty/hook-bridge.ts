@@ -6,8 +6,8 @@
  * This bridge:
  *   1. Generates a settings.json with command hooks pointing at small shell
  *      snippets that write sentinel/event files.
- *   2. Watches the Stop sentinel and the StopFailure files to fire
- *      `onTurnComplete`.
+ *   2. Watches for the files of the Stop and StopFailure hooks to fire
+ *      `onTurnComplete`, once per event.
  *   3. Tails the team-event file to fire `onTeamEvent`.
  *
  * NOTE: PreToolUse(AskUserQuestion) interactive answering is OUT OF SCOPE for
@@ -28,7 +28,7 @@ import type { FSWatcher } from 'node:fs';
 import type { PtyHookBridge, TurnFailure } from './contract.js';
 import { buildGuardHookScript, defaultDenialLogPath } from '../../../utils/memory-export-guard.js';
 
-const STOP_FAILURE_FILE = /^stop-failure-\d+\.json$/;
+const TURN_END_FILE = /^stop(-failure)?-\d+\.json$/;
 
 export interface HookBridgeOptions {
   /**
@@ -55,12 +55,11 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
   const bridgeDir = join(tmpdir(), `luckagent-pty-${bridgeId}`);
   mkdirSync(bridgeDir, { recursive: true });
 
-  const sentinelPath = join(bridgeDir, 'stop.flag');
   const teamEventPath = join(bridgeDir, 'team-events.jsonl');
   const settingsPath = join(bridgeDir, 'settings.json');
   const guardScriptPath = join(bridgeDir, 'memory-guard.cjs'); // [design-note U]
 
-  let turnCb: ((failure?: TurnFailure) => void) | null = null;
+  let turnCb: ((failure?: TurnFailure, at?: number) => void) | null = null;
   let teamCb: ((event: { kind: string; payload: unknown }) => void) | null = null;
 
   let sentinelWatcher: FSWatcher | null = null;
@@ -71,15 +70,16 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
   // ── writeSettings ────────────────────────────────────────────────────────
 
   async function writeSettings(overrides?: { apiKeyHelper?: string; env?: Record<string, string>; permissions?: { deny?: string[] } }): Promise<string> {
-    // Stop hook: Claude pipes hook JSON on stdin to the command.
-    // We `cat` stdin into the sentinel file so the watcher sees it change.
-    const stopCommand = `cat > ${sentinelPath}`;
-
-    // StopFailure hook: fires INSTEAD of Stop when an API error ends the turn
-    // (claude gave up retrying, bad key, usage limit …). One file per event,
-    // renamed into place: in an outage the main turn and its subagents fail
-    // together, and we must read each payload, whole, to tell them apart.
-    const stopFailureCommand = `cat > ${bridgeDir}/stop-failure-$$.tmp && mv -f ${bridgeDir}/stop-failure-$$.tmp ${bridgeDir}/stop-failure-$$.json`;
+    // Claude pipes the hook JSON on stdin. One file per event, renamed into
+    // place and deleted once read: macOS may report one write twice, and in an
+    // outage the main turn and its subagents fail together, so every payload
+    // must be read exactly once and whole.
+    const turnEndCommand = (name: string) =>
+      `cat > ${bridgeDir}/${name}-$$.tmp && mv -f ${bridgeDir}/${name}-$$.tmp ${bridgeDir}/${name}-$$.json`;
+    const stopCommand = turnEndCommand('stop');
+    // Fires INSTEAD of Stop when an API error ends the turn (claude gave up
+    // retrying, bad key, usage limit …).
+    const stopFailureCommand = turnEndCommand('stop-failure');
 
     // [design-note U] 记忆库出站闸门：PTY 后端的 claude 只认 --settings 里的 command 钩子，
     // 把与进程内同源的分类逻辑生成为独立脚本，Bash 调用前逐条判定，命中即 deny。
@@ -138,7 +138,7 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
 
   // ── onTurnComplete ───────────────────────────────────────────────────────
 
-  function onTurnComplete(cb: (failure?: TurnFailure) => void): void {
+  function onTurnComplete(cb: (failure?: TurnFailure, at?: number) => void): void {
     turnCb = cb;
     startSentinelWatcher();
   }
@@ -146,25 +146,9 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
   function startSentinelWatcher(): void {
     if (sentinelWatcher || disposed) return;
 
-    // fs.watch fires on file creation/modification.
-    // We need to handle the case where the file doesn't exist yet.
-    const watchDir = bridgeDir;
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-
-    sentinelWatcher = watch(watchDir, (eventType, filename) => {
-      if (filename && STOP_FAILURE_FILE.test(filename)) {
-        handleStopFailure(join(bridgeDir, filename));
-        return;
-      }
-      if (filename !== 'stop.flag') return;
-      // Debounce — fs.watch can fire multiple events for a single write.
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        debounceTimer = null;
-        if (turnCb && !disposed) {
-          turnCb();
-        }
-      }, 50);
+    sentinelWatcher = watch(bridgeDir, (_eventType, filename) => {
+      const kind = filename ? TURN_END_FILE.exec(filename) : null;
+      if (kind) handleTurnEnd(join(bridgeDir, kind[0]), Boolean(kind[1]));
     });
 
     sentinelWatcher.on('error', () => {
@@ -172,14 +156,20 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
     });
   }
 
-  function handleStopFailure(file: string): void {
+  function handleTurnEnd(file: string, failed: boolean): void {
     if (disposed) return;
     let raw: string;
+    let at: number;
     try {
+      at = statSync(file).mtimeMs; // when claude ran the hook; mv keeps it
       raw = readFileSync(file, 'utf8');
       rmSync(file, { force: true });
     } catch {
       return; // a second watch event for a file we already took
+    }
+    if (!failed) {
+      turnCb?.(undefined, at);
+      return;
     }
     let payload: Record<string, unknown> = {};
     try {
@@ -190,7 +180,7 @@ export function createHookBridge(options?: HookBridgeOptions): PtyHookBridge {
     // A subagent's failure. The main turn goes on (claude hands it the error).
     if (payload.agent_id) return;
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
-    turnCb?.({ message: str(payload.last_assistant_message), error: str(payload.error) });
+    turnCb?.({ message: str(payload.last_assistant_message), error: str(payload.error) }, at);
   }
 
   // ── onTeamEvent ──────────────────────────────────────────────────────────

@@ -51,7 +51,9 @@ import {
   MenuBlockedError,
   PROMPT_DELIVERY_TIMEOUT_MS,
   isInterruptRecord,
+  isTaskNotification,
   movesTranscript,
+  recordTime,
   promptArrivedIntact,
   screenForLog,
   screenShowsBusy,
@@ -152,6 +154,12 @@ export function readLatestExitPlan(
  */
 const RESULT_DRAIN_MS = 450;
 
+/**
+ * How long a Stop waits for the record of a prompt we are just typing: Enter is
+ * pressed 0.8s after the text, the record is read up to ~0.3s later.
+ */
+const PROMPT_RECORD_WAIT_MS = 1500;
+
 /** Extract a typeable prompt string from an input user message, or null. */
 function extractPromptText(m: PtyUserMessage): string | null {
   const content = m.message?.content;
@@ -215,6 +223,11 @@ export const ptyQuery = (args: {
   // yet, or sits in claude's own queue, a Stop can only belong to earlier work.
   let promptTyped = false;
   let promptQueued = false;
+  // Earliest moment the current prompt can have been running: when we typed it,
+  // then, once the transcript tells, when claude took it. claude takes a queued
+  // prompt ~10ms after the Stop of the work before it, and we may read the two
+  // in either order, so a Stop is judged by when it happened, not when we see it.
+  let promptStartedAt = 0;
   // The typed prompt we have not yet seen in the transcript (null = none).
   let undelivered: { text: string } | null = null;
   // A /clear-style command moved claude to another transcript file: the
@@ -260,14 +273,34 @@ export const ptyQuery = (args: {
     });
 
     // Stop-hook → synthesize a terminal `result` after a short drain delay.
-    hookBridge.onTurnComplete((failure) => {
+    hookBridge.onTurnComplete((failure, at = Date.now()) => {
       if (disposed) return;
       if (failure) logger.warn({ sessionId, turnInFlight, ...failure }, 'ptyQuery: API error ended the turn');
-      if (turnInFlight && (!promptTyped || promptQueued)) {
-        logger.info({ promptTyped, promptQueued }, 'ptyQuery: Stop hook of earlier work — current turn goes on');
+      // Typed, but not in the transcript yet: it may still turn out to be queued
+      // or started after this Stop. Normally known long before the turn ends.
+      if (turnInFlight && promptTyped && undelivered) void settleThenEnd(at, failure);
+      else endTurn(at, failure);
+    });
+
+    /** Wait until the transcript shows the prompt (or won't), then decide. */
+    async function settleThenEnd(at: number, failure?: TurnFailure): Promise<void> {
+      const turn = turnSeq;
+      const active = () => !disposed && turnInFlight && turnSeq === turn;
+      const deadline = Date.now() + PROMPT_RECORD_WAIT_MS;
+      while (active() && undelivered && Date.now() < deadline) await sleep(30);
+      if (active()) endTurn(at, failure); // else it was stopped meanwhile
+    }
+
+    function endTurn(at: number, failure?: TurnFailure): void {
+      if (turnInFlight && (!promptTyped || promptQueued || at < promptStartedAt)) {
+        logger.info(
+          { promptTyped, promptQueued, startedAfterMs: Math.round(promptStartedAt - at) },
+          'ptyQuery: Stop hook of earlier work — current turn goes on',
+        );
         // In case we are wrong about the queue (its records are read with a
         // delay) and this was our own Stop: don't wait for another one forever.
-        if (promptQueued) void watchForSilentEnd(turnSeq, failure);
+        // (A prompt not seen yet has watchPromptDelivery looking after it.)
+        if (promptTyped && !undelivered) void watchForSilentEnd(turnSeq, failure);
         return;
       }
       const turn = turnSeq;
@@ -282,7 +315,7 @@ export const ptyQuery = (args: {
         if (disposed || turnSeq !== turn) return;
         out.enqueue(turnEndResult(usage, failure));
       }, RESULT_DRAIN_MS);
-    });
+    }
 
     // Scanner loop: adapt each raw record into the output channel.
     void runScanner();
@@ -566,7 +599,11 @@ export const ptyQuery = (args: {
         const delivery = isSlash || transcriptMoved ? null : { text };
         undelivered = delivery;
         try {
-          await session.typePrompt(text, () => (promptTyped = !isStopped()));
+          await session.typePrompt(text, () => {
+            promptTyped = !isStopped();
+            promptStartedAt = Date.now();
+            return promptTyped;
+          });
         } catch (err) {
           if (err instanceof MenuBlockedError) {
             // Stopped meanwhile: interrupt() closed the turn and the menu.
@@ -631,13 +668,20 @@ export const ptyQuery = (args: {
     if (rec.type === 'queue-operation') {
       // Typed while claude was busy: 'enqueue' now, 'remove' / 'dequeue' once it
       // is handed to the model (in the running turn, or in one of its own).
-      promptQueued = rec.operation === 'enqueue' && (promptQueued || submittedPromptText(rec) !== null);
+      // Notifications of background tasks share the queue; a prompt goes first.
+      if (rec.operation === 'enqueue') {
+        promptQueued ||= submittedPromptText(rec) !== null;
+      } else if (promptQueued && !isTaskNotification(rec.content)) {
+        promptQueued = false;
+        promptStartedAt = recordTime(rec);
+      }
     }
     if (!undelivered) return;
     const received = submittedPromptText(rec);
     if (received === null) return;
     const { text } = undelivered;
     undelivered = null;
+    if (!promptQueued) promptStartedAt = recordTime(rec);
     if (!promptArrivedIntact(text, received)) {
       // The turn runs, but on a damaged prompt (typically its start was eaten).
       logger.warn(

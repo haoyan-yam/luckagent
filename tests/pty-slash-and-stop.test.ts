@@ -49,6 +49,8 @@ const { ptyQuery } = await import('../src/engines/claude/pty/pty-query.js');
 let dir: string;
 const QUIET = 200;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The transcript record of a prompt claude has taken. */
+const user = (content: string) => ({ type: 'user', message: { role: 'user', content } });
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pty-slash-'));
@@ -58,7 +60,7 @@ afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 function start(extra: Record<string, unknown> = {}) {
   const prompt = new AsyncQueue<any>();
-  let stop: () => void = () => {};
+  let stop: (failure?: object, at?: number) => void = () => {};
   const logger = { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn(), child: vi.fn() } as any;
   const q = ptyQuery({
     prompt,
@@ -66,7 +68,7 @@ function start(extra: Record<string, unknown> = {}) {
       cwd: dir, resume: 'sid', logger, slashQuietMs: QUIET, promptDeliveryTimeoutMs: 60_000, ...extra,
       hookBridge: {
         writeSettings: async () => '/dev/null',
-        onTurnComplete: (cb: () => void) => { stop = cb; },
+        onTurnComplete: (cb: (failure?: object, at?: number) => void) => { stop = cb; },
         onTeamEvent: () => {}, dispose: async () => {},
       },
     } as any,
@@ -80,7 +82,7 @@ function start(extra: Record<string, unknown> = {}) {
     }
   })();
   const send = (text: string) => prompt.enqueue({ type: 'user', message: { role: 'user', content: text } });
-  return { q, results, types, send, fireStop: () => stop() };
+  return { q, results, types, send, fireStop: (at?: number) => stop(undefined, at) };
 }
 
 describe('slash commands without a Stop hook', () => {
@@ -176,6 +178,8 @@ describe('stop hits the turn it was pressed for', () => {
     ctl.afterType = () => new Promise<void>((r) => { release = r; });
     t.send('上一条');
     await wait(30);
+    ctl.records.enqueue(user('上一条'));
+    await wait(10);
     t.fireStop(); // a fast turn: over before typePrompt's double-Enter wait is
     await vi.waitFor(() => expect(t.results).toHaveLength(1), { timeout: 2000 });
     t.send('别执行');
@@ -197,6 +201,8 @@ describe('stop hits the turn it was pressed for', () => {
     const t = start();
     t.send('第一条');
     await wait(30);
+    ctl.records.enqueue(user('第一条'));
+    await wait(10);
     let release: () => void = () => {};
     ctl.interrupting = () => new Promise<void>((r) => { release = r; });
     t.fireStop(); // the turn ends by itself …
@@ -209,6 +215,8 @@ describe('stop hits the turn it was pressed for', () => {
     await wait(50);
     expect(t.results).toHaveLength(1); // the second turn was not closed
     expect(ctl.typed).toEqual(['第一条', '第二条']);
+    ctl.records.enqueue(user('第二条'));
+    await wait(10);
     t.fireStop();
     await vi.waitFor(() => expect(t.results).toHaveLength(2), { timeout: 2000 });
     expect(t.results[1].is_error).toBe(false);
@@ -285,8 +293,6 @@ describe('a stop waits for the half-finished reply', () => {
 });
 
 describe('a Stop hook of earlier work does not end the current turn', () => {
-  const user = (content: string) => ({ type: 'user', message: { role: 'user', content } });
-
   it('background wake-up finishes while our prompt still waits for the input box', async () => {
     const t = start();
     let release: () => void = () => {};
@@ -298,6 +304,8 @@ describe('a Stop hook of earlier work does not end the current turn', () => {
     expect(t.results).toEqual([]);
     release();
     await wait(30);
+    ctl.records.enqueue(user('用户的问题'));
+    await wait(10);
     t.fireStop(); // ours
     await vi.waitFor(() => expect(t.results).toHaveLength(1), { timeout: 2000 });
     await t.q.dispose?.();
@@ -318,6 +326,90 @@ describe('a Stop hook of earlier work does not end the current turn', () => {
     await wait(30);
     t.fireStop();
     await vi.waitFor(() => expect(t.results).toHaveLength(1), { timeout: 2000 });
+    await t.q.dispose?.();
+  });
+
+  // Real order (claude 2.1.346): Stop hook runs, ~10ms later the queued prompt is
+  // taken. The transcript is polled, so the second may reach us first.
+  it.each(['dequeue', 'remove'])('%s record read before the Stop that preceded it: our turn goes on', async (operation) => {
+    const t = start();
+    ctl.screen = RUNNING;
+    t.send('用户的问题');
+    await wait(30);
+    ctl.records.enqueue({ type: 'queue-operation', operation: 'enqueue', content: '用户的问题' });
+    await wait(60);
+    const stopAt = Date.now() - 40;
+    ctl.records.enqueue({
+      type: 'queue-operation', operation, timestamp: new Date(stopAt + 10).toISOString(),
+      ...(operation === 'remove' ? { content: '用户的问题' } : {}),
+    });
+    await wait(10);
+    t.fireStop(stopAt); // the running work's
+    await wait(700);
+    expect(t.results).toEqual([]);
+    t.fireStop(Date.now() - 10); // ours
+    await vi.waitFor(() => expect(t.results).toHaveLength(1), { timeout: 2000 });
+    await wait(QUIET * 3);
+    expect(t.results).toHaveLength(1);
+    await t.q.dispose?.();
+  });
+
+  it('taken into the running turn (removed before its Stop): that Stop ends our turn', async () => {
+    const t = start();
+    ctl.screen = RUNNING;
+    t.send('用户的问题');
+    await wait(30);
+    const at = Date.now();
+    ctl.records.enqueue({ type: 'queue-operation', operation: 'enqueue', content: '用户的问题', timestamp: new Date(at).toISOString() });
+    ctl.records.enqueue({ type: 'queue-operation', operation: 'remove', content: '用户的问题', timestamp: new Date(at + 5).toISOString() });
+    await wait(30);
+    t.fireStop(at + 20);
+    await vi.waitFor(() => expect(t.results).toHaveLength(1), { timeout: 1000 });
+    await t.q.dispose?.();
+  });
+
+  it('a notification leaving the queue is not our prompt being taken', async () => {
+    const t = start();
+    ctl.screen = RUNNING;
+    t.send('用户的问题');
+    await wait(30);
+    const note = '<task-notification>done</task-notification>';
+    ctl.records.enqueue({ type: 'queue-operation', operation: 'enqueue', content: note });
+    ctl.records.enqueue({ type: 'queue-operation', operation: 'enqueue', content: '用户的问题' });
+    ctl.records.enqueue({ type: 'queue-operation', operation: 'remove', content: note });
+    await wait(30);
+    t.fireStop();
+    await wait(700);
+    expect(t.results).toEqual([]);
+    await t.q.dispose?.();
+  });
+
+  it.each([
+    ['starts a turn of its own', (at: number) => [{ ...user('用户的问题'), timestamp: new Date(at).toISOString() }]],
+    ['is queued', () => [{ type: 'queue-operation', operation: 'enqueue', content: '用户的问题' }]],
+  ])('earlier work stops while our prompt is still being entered, which then %s: our turn goes on', async (_name, records) => {
+    const t = start();
+    ctl.screen = RUNNING;
+    t.send('用户的问题'); // typed, Enter comes 0.8s later
+    await wait(50);
+    t.fireStop();
+    await wait(800);
+    expect(t.results).toEqual([]);
+    for (const r of records(Date.now())) ctl.records.enqueue(r);
+    await wait(1500);
+    expect(t.results).toEqual([]);
+    await t.q.dispose?.();
+  });
+
+  it('stopped while such a Stop waits for the prompt record: one result', async () => {
+    const t = start();
+    t.send('用户的问题');
+    await wait(50);
+    t.fireStop();
+    await wait(100);
+    await t.q.interrupt();
+    await wait(2200);
+    expect(t.results).toHaveLength(1);
     await t.q.dispose?.();
   });
 
@@ -355,6 +447,8 @@ describe('a Stop hook of earlier work does not end the current turn', () => {
     t.send('用户的问题');
     await wait(700);
     expect(t.results).toEqual([]);
+    ctl.records.enqueue(user('用户的问题'));
+    await wait(10);
     t.fireStop();
     await vi.waitFor(() => expect(t.results).toHaveLength(1), { timeout: 2000 });
     await t.q.dispose?.();

@@ -353,11 +353,12 @@ export interface PtyHookBridge {
   /** Absolute path of the generated settings.json (with command hooks). */
   writeSettings(overrides?: { apiKeyHelper?: string; env?: Record<string, string> }): Promise<string>;
   /**
-   * Register the per-turn completion callback. Called without an argument on a
-   * normal end (Stop hook), with the failure when an API error ended the turn
-   * (StopFailure hook; claude then fires no Stop).
+   * Register the per-turn completion callback, called once per ended turn:
+   * without a failure on a normal end (Stop hook), with it when an API error
+   * ended the turn (StopFailure hook; claude then fires no Stop). `at` is when
+   * claude ran the hook (epoch ms); the callback itself comes a little later.
    */
-  onTurnComplete(cb: (failure?: TurnFailure) => void): void;
+  onTurnComplete(cb: (failure?: TurnFailure, at?: number) => void): void;
   /** Register team-event callback (TaskCreated/Completed/TeammateIdle). */
   onTeamEvent(cb: (event: { kind: string; payload: unknown }) => void): void;
   /** Tear down watchers/fifos. */
